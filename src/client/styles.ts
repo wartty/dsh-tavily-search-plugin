@@ -47,6 +47,60 @@ const CARD_CSS = `
 /* The same note inside a field row: the column's own gap spaces it, so it must not
    carry the card-level note's top padding. */
 .dstav-key-note { padding-top: 0; }
+/* ---- The API-key list: settings list (apiKeyEnvs) + per-row literals ---- */
+.dstav-keys {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 12px 0;
+}
+/* The panel replaces the first field row, so it owes the row below it the
+   separator that the field-adjacent rule would otherwise supply. */
+.dstav-keys + .dstav-field { border-top: 1px solid var(--dsw-alias-border-l2); }
+.dstav-keys-head {
+  align-items: center; gap: 8px;
+  display: flex;
+}
+.dstav-keys-title {
+  min-width: 0;
+  color: var(--dsw-alias-label-primary);
+  flex: 1;
+  font-size: 13px; font-weight: 500; line-height: 1.5;
+}
+.dstav-keys-add {
+  font: inherit; color: var(--dsw-alias-label-secondary);
+  background: 0 0; cursor: pointer;
+  border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px;
+  padding: 4px 10px; font-size: 12px; line-height: 1.5;
+}
+.dstav-keys-add:hover:not(:disabled) {
+  color: var(--dsw-alias-label-primary);
+  border-color: var(--dsw-alias-label-dimmed);
+}
+.dstav-keys-add:disabled { cursor: default; opacity: .5; }
+.dstav-keyrow {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-2);
+}
+.dstav-keyrow-head { align-items: center; gap: 8px; display: flex; }
+.dstav-keyrow-label {
+  color: var(--dsw-alias-label-secondary);
+  min-width: 0;
+  font-size: 12px; font-weight: 500; line-height: 1.5;
+}
+.dstav-keyrow-head .dstav-keyrow-label { flex: 1; }
+.dstav-keyrow-remove {
+  font: inherit; color: var(--dsw-alias-label-secondary);
+  background: 0 0; cursor: pointer;
+  border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px;
+  padding: 2px 10px; font-size: 12px; line-height: 1.5;
+}
+.dstav-keyrow-remove:hover:not(:disabled) {
+  color: var(--dsw-alias-state-error-primary);
+  border-color: var(--dsw-alias-state-error-primary);
+}
+.dstav-keyrow-remove:disabled { cursor: default; opacity: .5; }
 /* The one-line row the Plugin Manager shows inside its plugin list. */
 .dstav-summary {
   color: var(--dsw-alias-label-tertiary);

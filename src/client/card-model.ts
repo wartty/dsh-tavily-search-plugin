@@ -16,6 +16,16 @@
  * - Only the fields this save planned are dropped on the way out, so anything
  *   typed while the writes were in flight stays as the next edit.
  *
+ * KEY PLANE (the API-key list):
+ * - The rows the view shows come from a staged draft, else the section's
+ *   `apiKeyEnvs`, else `[apiKeyEnv]` — so a legacy one-key entry opens as one row.
+ * - The row LIST is settings (`apiKeyEnvs`); the literals are NOT. Each literal
+ *   goes to the credential domain under its row's own reference and is confirmed
+ *   by a `describe` read, exactly like a field write is confirmed by re-reading
+ *   the user layer.
+ * - Removing a row never deletes a stored credential: it only stops the list from
+ *   referencing it, which is why the UI says so in plain words.
+ *
  * State matrix the view renders against (the card never silently disappears):
  * - `undefined` form: the settings services were absent at mount.
  * - scope `loading`: the host has not answered yet.
@@ -292,10 +302,14 @@ export interface CardShell {
   failed: boolean
 }
 
-/** The API-key plane's state (kept out of the settings document on purpose). */
-export interface CredentialState {
-  /** Credential reference the key is stored under. */
-  ref: string
+/**
+ * What the credentials domain last answered about one reference.
+ *
+ * Kept per REFERENCE, not per row: renaming a row points it at another reference,
+ * whose facts are either already known or fetched again, and renaming back shows
+ * the old answer without a round trip.
+ */
+interface KeyFacts {
   /** The credentials domain has a value for this reference; meaningless while `unknown`. */
   configured: boolean
   /** Source layer supplying the value, when the host named one. */
@@ -310,24 +324,79 @@ export interface CredentialState {
    * would misread as "my key is gone".
    */
   unknown: boolean
-  /** Last staged literal; cleared once the write lands. */
-  staged: string
-  /** A non-empty literal is staged. */
-  dirty: boolean
-  saving: boolean
 }
 
 /** The credential plane before the host has answered anything. */
-function idleCredential(ref = TAVILY_API_KEY_ENV): CredentialState {
-  return {
-    ref,
-    configured: false,
-    writable: true,
-    unknown: true,
-    staged: '',
-    dirty: false,
-    saving: false,
-  }
+function idleKeyFacts(): KeyFacts {
+  return { configured: false, writable: true, unknown: true }
+}
+
+/** One staged API-key row: the reference name plus the literal typed into it. */
+interface KeyRowDraft {
+  /**
+   * Stable row identity, deliberately separate from the reference name: renaming
+   * a row must keep the literal the user already typed there, and React needs a
+   * key that survives the rename.
+   */
+  id: string
+  /** Reference name as typed; may be invalid or duplicated until Save refuses it. */
+  ref: string
+  /** Staged literal (`''` when this row has no new value). */
+  value: string
+}
+
+/** What the view renders for one API-key row. */
+export interface KeyRowState extends KeyFacts {
+  /** Stable row identity (see {@link KeyRowDraft.id}). */
+  id: string
+  /** Current reference name (a draft, so it can be invalid or duplicated). */
+  ref: string
+  /** Staged literal, `''` when this row has no new value. */
+  staged: string
+  /** A non-empty literal is staged. */
+  dirty: boolean
+  /** A save is in flight (the model locks the controls, the badge reports it). */
+  saving: boolean
+  /** The reference name is not a POSIX identifier (empty counts as invalid). */
+  refInvalid: boolean
+  /** The reference name repeats another row's. */
+  refDuplicate: boolean
+}
+
+/**
+ * Most references one `credentials.describe` call may carry.
+ *
+ * The domain caps a batch, so a card with more rows splits the read instead of
+ * dropping the state of every row past the cap.
+ */
+const KEY_DESCRIBE_BATCH = 64
+
+/**
+ * Grammar the credential seam accepts for a reference name.
+ *
+ * Mirrors the host's `POSIX_IDENTIFIER` in `../index.ts`: a name the host would
+ * refuse is refused here, before Save can only fail at the schema with the
+ * generic footer message.
+ */
+const POSIX_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+/** The reference-list change one Save will run. */
+type KeyRefsWrite =
+  | { kind: 'set'; refs: string[] }
+  | { kind: 'clear' }
+
+/** One staged literal one Save will commit. */
+interface KeyValueWrite {
+  rowId: string
+  ref: string
+  value: string
+}
+
+/** The key plane's share of one Save. */
+interface KeySavePlan {
+  refs: KeyRefsWrite | undefined
+  values: KeyValueWrite[]
+  refused: boolean
 }
 
 /** Remote event announcing that a credential reference changed. */
@@ -347,7 +416,21 @@ export class CardForm {
   private readonly disposeRemote: () => void
   private saving = false
   private failed = false
-  private credential: CredentialState = idleCredential()
+  /**
+   * Staged API-key rows. `undefined` means "untouched", so the view renders the
+   * section's effective reference list; an empty array is a real edit (the user
+   * removed every row, which Save turns into "clear `apiKeyEnvs`").
+   */
+  private keyDraft: KeyRowDraft[] | undefined
+  /** Monotonic id source for key rows (see {@link KeyRowDraft.id}). */
+  private keyIdSeq = 0
+  /** Last known facts per reference (see {@link KeyFacts}). */
+  private readonly keyFacts = new Map<string, KeyFacts>()
+  /**
+   * Bumped by every read that will publish. A response whose token is stale is
+   * dropped: it describes a row list the user has since changed.
+   */
+  private keyReadToken = 0
   /** Cached projection: `useSyncExternalStore` needs a value that is stable between publishes. */
   private shellState: CardShell
   private plannedWrites: FieldWrite[]
@@ -359,12 +442,20 @@ export class CardForm {
     this.plannedWrites = this.buildPlan()
     this.shellState = this.buildShell()
     this.disposeScope = scope.subscribe(() => this.publish())
-    void this.readCredential()
+    // The effective reference list is knowable before the host's first answer: an
+    // unresolved section falls back to the default reference, exactly like the
+    // host's own resolution rule.
+    void this.refreshKeys()
     // The payload is a ref string on current DSH; older builds wrapped it in
-    // `{ref}`. Only our own reference is interesting.
+    // `{ref}`. Only references this card renders are interesting.
     this.disposeRemote = remote.$on(CREDENTIAL_UPDATED_EVENT, (payload) => {
       const ref = credentialRefOf(payload)
-      if (ref !== undefined && ref === this.credential.ref) void this.readCredential()
+      if (ref === undefined) {
+        // A payload without a reference invalidates the whole plane.
+        void this.refreshKeys(true)
+        return
+      }
+      if (this.effectiveKeyRows().some(row => row.ref === ref)) void this.reloadKey(ref)
     })
   }
 
@@ -424,9 +515,94 @@ export class CardForm {
     return undefined
   }
 
-  /** The API-key plane's state. */
-  keyState(): CredentialState {
-    return this.credential
+  /**
+   * The API-key rows the view renders, in rotation order.
+   *
+   * Structural equality is not promised: the view re-reads this on every publish,
+   * and callers only render it.
+   * @returns one state per effective row (a staged draft wins over the section).
+   */
+  keyRows(): readonly KeyRowState[] {
+    const rows = this.effectiveKeyRows()
+    const counts = new Map<string, number>()
+    for (const row of rows) counts.set(row.ref, (counts.get(row.ref) ?? 0) + 1)
+    // A row whose reference only exists in the staged draft has no host value to
+    // ask about; it renders as a known "unconfigured" row rather than "unknown",
+    // because the question has not been asked yet (see refreshKeys).
+    const sectionRefs = new Set(credentialRefsIn(this.scope.getSnapshot()))
+    return rows.map((row) => {
+      const facts = this.keyFacts.get(row.ref)
+        ?? (sectionRefs.has(row.ref) ? idleKeyFacts() : { configured: false, writable: true, unknown: false })
+      return {
+        id: row.id,
+        ref: row.ref,
+        staged: row.value,
+        dirty: row.value.length > 0,
+        saving: this.saving,
+        configured: facts.configured,
+        source: facts.source,
+        writable: facts.writable,
+        unknown: facts.unknown,
+        refInvalid: !isValidCredentialRef(row.ref),
+        refDuplicate: row.ref.length > 0 && (counts.get(row.ref) ?? 0) > 1,
+      }
+    })
+  }
+
+  /**
+   * Add a row under the first unused default reference name.
+   *
+   * The default sequence (`TAVILY_API_KEY`, `TAVILY_API_KEY_2`, …) is the one an
+   * existing single-key setup already uses, so the first added row matches the
+   * reference an old entry resolves against.
+   */
+  addKey(): void {
+    const rows = this.materializeKeys()
+    rows.push({ id: this.nextKeyId(), ref: nextKeyRef(new Set(rows.map(row => row.ref))), value: '' })
+    this.failed = false
+    this.publish()
+  }
+
+  /**
+   * Remove one row from the LIST. The stored credential is deliberately left in
+   * place: deleting a secret is not something a row removal should do by surprise
+   * (see `keys.removeHint`), and the value may still be used by another entry.
+   * @param id - stable row identity ({@link KeyRowState.id}).
+   */
+  removeKey(id: string): void {
+    const rows = this.materializeKeys()
+    const index = rows.findIndex(row => row.id === id)
+    if (index < 0) return
+    rows.splice(index, 1)
+    this.failed = false
+    this.publish()
+  }
+
+  /**
+   * Rename one row's reference. The staged literal stays with the row, so a
+   * rename never makes the user retype a key they already entered.
+   * @param id - stable row identity ({@link KeyRowState.id}).
+   * @param ref - the reference name as typed (validated at Save, previewed now).
+   */
+  renameKey(id: string, ref: string): void {
+    const row = this.materializeKeys().find(entry => entry.id === id)
+    if (row === undefined) return
+    row.ref = ref
+    this.failed = false
+    this.publish()
+  }
+
+  /**
+   * Stage a literal for one row; the commit happens in `save()`.
+   * @param id - stable row identity ({@link KeyRowState.id}).
+   * @param value - the literal typed into the row (empty clears the staging).
+   */
+  editKeyValue(id: string, value: string): void {
+    const row = this.materializeKeys().find(entry => entry.id === id)
+    if (row === undefined) return
+    row.value = value
+    this.failed = false
+    this.publish()
   }
 
   /** Stage a text edit for one field. */
@@ -443,17 +619,13 @@ export class CardForm {
     this.publish()
   }
 
-  /** Drop every staged edit without touching the host. */
+  /** Drop every staged edit (settings and keys) without touching the host. */
   discard(): void {
     this.staged.clear()
-    this.credential = { ...this.credential, staged: '', dirty: false }
+    // Facts are host answers, not edits, so they survive a discard: only the
+    // staged row list and its literals are dropped.
+    this.keyDraft = undefined
     this.failed = false
-    this.publish()
-  }
-
-  /** API-key plane: stage the literal; the commit happens in `save()`. */
-  editKey(text: string): void {
-    this.credential = { ...this.credential, staged: text, dirty: text.length > 0 }
     this.publish()
   }
 
@@ -463,11 +635,13 @@ export class CardForm {
     // the same drafts twice and race the revision fence.
     if (this.saving) return
     const plan = this.plannedWrites
-    const credentialWrite = this.credential.dirty && this.credential.staged.length > 0
-    if (plan.length === 0 && !credentialWrite) return
+    const keyPlan = this.buildKeyPlan()
+    const keyWork = keyPlan.refused || keyPlan.refs !== undefined || keyPlan.values.length > 0
+    if (plan.length === 0 && !keyWork) return
 
-    // A refused draft refuses the whole save, credential write included.
-    if (plan.some(write => write.kind === 'refused')) {
+    // A refused draft refuses the whole save, key writes included: applying the
+    // valid half would leave the document describing something nobody asked for.
+    if (plan.some(write => write.kind === 'refused') || keyPlan.refused) {
       this.failed = true
       this.publish()
       return
@@ -475,10 +649,10 @@ export class CardForm {
 
     this.saving = true
     this.failed = false
-    if (credentialWrite) this.credential = { ...this.credential, saving: true }
     this.publish()
 
     const written = new Set<string>()
+    let clearedRefs = false
     try {
       // Sequential by design: every settings write is fenced by the revision it
       // read, so parallel writes would race each other's fence.
@@ -486,13 +660,28 @@ export class CardForm {
         if (await this.apply(write)) written.add(write.field)
         else this.failed = true
       }
-      if (credentialWrite && !await this.writeCredential()) this.failed = true
+      // The reference list lands before the literals: a key that landed must
+      // always be reachable from the list the document now holds.
+      if (keyPlan.refs !== undefined) {
+        if (await this.applyKeyRefs(keyPlan.refs)) clearedRefs = keyPlan.refs.kind === 'clear'
+        else this.failed = true
+      }
+      for (const write of keyPlan.values) {
+        if (await this.writeKeyValue(write)) this.clearKeyValue(write)
+        else this.failed = true
+      }
     } finally {
       // Drop only what this save planned: an edit staged while the writes were in
       // flight is the user's next change, not part of this one.
       for (const field of written) this.staged.delete(field)
+      // A successful clear re-exposes the section's fallback row, so the draft
+      // must yield to the section again — otherwise the empty list would stay
+      // "dirty" forever against a list the host no longer holds.
+      if (clearedRefs && this.keyDraft !== undefined && this.keyDraft.length === 0) {
+        this.keyDraft = undefined
+      }
+      this.settleKeyDraft()
       this.saving = false
-      this.credential = { ...this.credential, saving: false }
       this.publish()
     }
   }
@@ -522,81 +711,251 @@ export class CardForm {
   }
 
   /**
-   * Commit the staged literal through the credentials domain.
-   * @returns whether the host now holds a value for the reference.
+   * Write the API-key reference list to the settings section.
+   *
+   * A non-empty list is stored as `apiKeyEnvs`; an empty list must be an `unset`,
+   * because an empty override would mean "no reference at all" while the host's
+   * rule is "empty falls back to `apiKeyEnv`".
+   * @param write - the list write Save planned.
+   * @returns whether the user layer now describes exactly this write.
    */
-  private async writeCredential(): Promise<boolean> {
+  private async applyKeyRefs(write: KeyRefsWrite): Promise<boolean> {
     try {
-      await this.remote.credentials.set(this.credential.ref, this.credential.staged)
-      // The literal landed even if a settings write in the same save did not, so
-      // drop it here rather than letting the box show a key the host already has.
-      this.credential = { ...this.credential, staged: '', dirty: false }
-      await this.readCredential()
-      return true
+      if (write.kind === 'set') await this.scope.set('apiKeyEnvs', [...write.refs])
+      else await this.scope.unset('apiKeyEnvs')
+    } catch {
+      return false
+    }
+    const layer = recordOf(this.scope.getSnapshot().user) ?? {}
+    if (write.kind === 'clear') return !Object.hasOwn(layer, 'apiKeyEnvs')
+    return Object.hasOwn(layer, 'apiKeyEnvs') && sameValue(layer['apiKeyEnvs'], write.refs)
+  }
+
+  /**
+   * Commit one staged literal through the credentials domain.
+   *
+   * The promise resolving only means the domain accepted the call; the `describe`
+   * re-read is what proves the reference resolves to a value, so an ANSWER saying
+   * "still not configured" is a failed write (the host kept its old state) and the
+   * draft stays. A read that cannot be made at all is a different thing: it says
+   * nothing about the write, so the row turns `unknown` (honest about what is
+   * known) while the accepted write is still treated as landed.
+   * @param write - one staged literal.
+   * @returns whether the write landed (see the read-failure case above).
+   */
+  private async writeKeyValue(write: KeyValueWrite): Promise<boolean> {
+    try {
+      await this.remote.credentials.set(write.ref, write.value)
     } catch {
       // A refused write is the CARD's failure (it surfaces through `shell.failed`);
       // it says nothing about what the host currently holds, so the read state and
       // its `unknown` flag stay untouched.
       return false
     }
+    const facts = await this.readKeyFacts(write.ref)
+    return facts === undefined || facts.configured
   }
 
   /**
-   * Read the credential plane's state for the current reference.
+   * Re-read one reference and keep the answer.
    *
-   * A failed read is non-fatal AND must not become an assertion: the last known
-   * values are kept and `unknown` is raised, so the badge reports "state unknown"
-   * instead of claiming the reference is unconfigured. The credentials service
-   * documents that refusal (`ok: false`) and a missing entry are both possible.
+   * A read failure keeps the last known facts but raises `unknown`, so the badge
+   * stops presenting them as verified.
+   * @param ref - the reference to read.
+   * @returns the facts when the domain answered, else `undefined`.
    */
-  private async readCredential(): Promise<void> {
-    const ref = credentialRefIn(this.scope.getSnapshot())
-    if (ref !== this.credential.ref) {
-      this.credential = idleCredential(ref)
-      this.publish()
-    }
-
-    /** Keep the last known facts, but stop presenting them as verified. */
-    const markUnknown = (): void => {
-      if (this.credential.unknown) return
-      this.credential = { ...this.credential, ref, unknown: true }
-      this.publish()
-    }
-
+  private async readKeyFacts(ref: string): Promise<KeyFacts | undefined> {
     let response: Awaited<ReturnType<RemoteLike['credentials']['describe']>>
     try {
       response = await this.remote.credentials.describe([ref])
     } catch {
-      markUnknown()
-      return
+      this.markKeysUnknown([ref])
+      return undefined
     }
-    // The reference may have moved while the read was in flight.
-    if (ref !== credentialRefIn(this.scope.getSnapshot())) return
     if (!response.ok) {
-      markUnknown()
-      return
+      this.markKeysUnknown([ref])
+      return undefined
     }
-
     const view = response.value[ref]
-    const next: CredentialState = {
-      ...this.credential,
-      ref,
+    const facts: KeyFacts = {
       configured: view?.configured ?? false,
-      // Assigned rather than conditionally spread: an answer that omits the layer
-      // (unconfigured) must CLEAR a previously reported one, or a stale layer would
-      // keep explaining a read-only state that no longer applies.
       source: view?.source,
       writable: view?.writable ?? true,
       unknown: false,
     }
-    if (
-      next.configured === this.credential.configured
-      && next.writable === this.credential.writable
-      && next.source === this.credential.source
-      && !this.credential.unknown
-    ) return
-    this.credential = next
+    this.keyFacts.set(ref, facts)
+    return facts
+  }
+
+  /**
+   * Forget one row's literal after its write landed.
+   *
+   * The row is matched by identity AND by the value that was planned: a literal
+   * typed while the write was in flight is the user's next change, not this one.
+   * @param write - the literal that landed.
+   */
+  private clearKeyValue(write: KeyValueWrite): void {
+    const row = this.keyDraft?.find(entry => entry.id === write.rowId)
+    if (row === undefined || row.ref !== write.ref || row.value !== write.value) return
+    row.value = ''
+  }
+
+  /**
+   * Drop the staged row list once it matches what the section now holds and no
+   * literal is left to write; the view then renders the section again.
+   */
+  private settleKeyDraft(): void {
+    const draft = this.keyDraft
+    if (draft === undefined || draft.some(row => row.value.length > 0)) return
+    const saved = credentialRefsIn(this.scope.getSnapshot())
+    if (sameStringList(draft.map(row => row.ref), saved)) this.keyDraft = undefined
+  }
+
+  /**
+   * Read the reference facts the view does not already know.
+   *
+   * A failed read is non-fatal AND must not become an assertion: the last known
+   * facts are kept and `unknown` is raised, so the badge reports "state unknown"
+   * instead of claiming the reference is unconfigured. The credentials service
+   * documents that refusal (`ok: false`) and a missing entry are both possible.
+   * @param force - re-read every reference, even ones already answered.
+   * @param only - restrict the read to these references (a single-ref refresh).
+   */
+  private async refreshKeys(force = false, only?: readonly string[]): Promise<void> {
+    // Only references the DOCUMENT owns are worth a round trip. A reference that
+    // merely sits in the staged draft (a row just added or a name being typed)
+    // has no host value yet; describing it would spend one call per keystroke and
+    // answer about a name that is not saved. Save turns those into section
+    // references, and the following publish describes them normally.
+    const sectionRefs = new Set(credentialRefsIn(this.scope.getSnapshot()))
+    const refs = [...new Set(only ?? this.effectiveKeyRows().map(row => row.ref))]
+      .filter(ref => isValidCredentialRef(ref) && sectionRefs.has(ref))
+    const missing = force ? refs : refs.filter(ref => !this.keyFacts.has(ref))
+    if (missing.length === 0) return
+    // One token for the whole run: a newer read (or a rename) supersedes this one,
+    // and its older answers must not overwrite the current rows.
+    const token = ++this.keyReadToken
+    for (let start = 0; start < missing.length; start += KEY_DESCRIBE_BATCH) {
+      const batch = missing.slice(start, start + KEY_DESCRIBE_BATCH)
+      let response: Awaited<ReturnType<RemoteLike['credentials']['describe']>>
+      try {
+        response = await this.remote.credentials.describe(batch)
+      } catch {
+        if (token !== this.keyReadToken) return
+        this.markKeysUnknown(batch)
+        continue
+      }
+      if (token !== this.keyReadToken) return
+      if (!response.ok) {
+        this.markKeysUnknown(batch)
+        continue
+      }
+      for (const ref of batch) {
+        const view = response.value[ref]
+        this.keyFacts.set(ref, {
+          configured: view?.configured ?? false,
+          // Assigned rather than conditionally spread: an answer that omits the
+          // layer (unconfigured) must CLEAR a previously reported one, or a stale
+          // layer would keep explaining a read-only state that no longer applies.
+          source: view?.source,
+          writable: view?.writable ?? true,
+          unknown: false,
+        })
+      }
+    }
     this.publish()
+  }
+
+  /** Keep the last known facts, but stop presenting them as verified. */
+  private markKeysUnknown(refs: readonly string[]): void {
+    for (const ref of refs) {
+      const previous = this.keyFacts.get(ref) ?? idleKeyFacts()
+      this.keyFacts.set(ref, { ...previous, unknown: true })
+    }
+  }
+
+  /** Re-read one reference after a `credentials/reference-updated` event. */
+  private async reloadKey(ref: string): Promise<void> {
+    // Deliberately NOT `delete` first: the previous facts must survive a failed
+    // read so the badge can say "unknown" instead of resetting to "unconfigured".
+    await this.refreshKeys(true, [ref])
+  }
+
+  /**
+   * Freeze the section-derived rows into a draft so an edit has a list to mutate.
+   *
+   * The ids are the ones the view is already rendering (`base:<index>:<ref>`), so
+   * an edit addressed by a rendered row id finds its row instead of missing it.
+   * Renaming copies the object rather than re-deriving, so the id survives.
+   * @returns the mutable draft (the same array on later calls).
+   */
+  private materializeKeys(): KeyRowDraft[] {
+    if (this.keyDraft === undefined) this.keyDraft = this.effectiveKeyRows().map(row => ({ ...row }))
+    return this.keyDraft
+  }
+
+  /** Mint a stable row id. */
+  private nextKeyId(): string {
+    this.keyIdSeq += 1
+    return `key-${this.keyIdSeq}`
+  }
+
+  /**
+   * The rows the view shows: a staged draft if one exists, else the section's
+   * effective references (which is where a legacy one-key entry lands).
+   * @returns the row drafts in rotation order.
+   */
+  private effectiveKeyRows(): readonly KeyRowDraft[] {
+    if (this.keyDraft !== undefined) return this.keyDraft
+    return credentialRefsIn(this.scope.getSnapshot())
+      .map((ref, index) => ({ id: `base:${index}:${ref}`, ref, value: '' }))
+  }
+
+  /**
+   * The key plane's share of Save.
+   * @returns one reference-list write (when the list changed), the staged
+   *   literals, and whether any row would be refused.
+   */
+  private buildKeyPlan(): KeySavePlan {
+    const rows = this.keyRows()
+    // One bad reference refuses the whole save: writing the valid rows would
+    // leave the document describing a list nobody asked for (same rule as fields).
+    if (rows.some(row => row.refInvalid || row.refDuplicate)) {
+      return { refs: undefined, values: [], refused: true }
+    }
+    return {
+      refs: this.keyRefsToWrite(rows),
+      values: rows
+        .filter(row => row.staged.length > 0)
+        .map(row => ({ rowId: row.id, ref: row.ref, value: row.staged })),
+      refused: false,
+    }
+  }
+
+  /**
+   * The list write Save would run, if the staged list differs from the section.
+   * @param rows - the rendered rows (draft order is rotation order).
+   * @returns the write, or `undefined` when the section already describes it.
+   */
+  private keyRefsToWrite(rows: readonly KeyRowState[]): KeyRefsWrite | undefined {
+    // No draft means the view is derived from the section already.
+    if (this.keyDraft === undefined) return undefined
+    const refs = rows.map(row => row.ref)
+    if (sameStringList(refs, credentialRefsIn(this.scope.getSnapshot()))) return undefined
+    return refs.length === 0 ? { kind: 'clear' } : { kind: 'set', refs }
+  }
+
+  /** Whether the key plane has staged work (a changed list or a typed literal). */
+  private keyDirty(): boolean {
+    const draft = this.keyDraft
+    if (draft === undefined) return false
+    if (draft.some(row => row.value.length > 0)) return true
+    return !sameStringList(draft.map(row => row.ref), credentialRefsIn(this.scope.getSnapshot()))
+  }
+
+  /** Whether a key reference name would be refused at Save. */
+  private keyInvalid(): boolean {
+    return this.keyRows().some(row => row.refInvalid || row.refDuplicate)
   }
 
   /**
@@ -632,8 +991,10 @@ export class CardForm {
         : snapshot.status === 'unavailable' ? 'unavailable' : 'loading',
       available: snapshot.status === 'ready',
       writable: snapshot.writable,
-      dirty: this.plannedWrites.length > 0,
-      invalid: this.plannedWrites.some(write => write.kind === 'refused'),
+      // The key list lives outside `staged` but is the same kind of pending work:
+      // Discard must undo it and Save must not ignore it.
+      dirty: this.plannedWrites.length > 0 || this.keyDirty(),
+      invalid: this.plannedWrites.some(write => write.kind === 'refused') || this.keyInvalid(),
       saving: this.saving,
       failed: this.failed,
     }
@@ -641,9 +1002,16 @@ export class CardForm {
 
   /** Recompute the projection, then wake the subscribers. */
   private publish(): void {
+    // A draft that no longer differs from the section is not a draft: dropping it
+    // keeps a later host-side list update visible (the draft would otherwise pin
+    // the rows a no-op edit materialized).
+    this.settleKeyDraft()
     this.plannedWrites = this.buildPlan()
     this.shellState = this.buildShell()
     for (const listener of this.listeners) listener()
+    // A reference that just appeared (added row, renames, a snapshot from the
+    // host) has no facts yet; `refreshKeys` is a no-op once every row is known.
+    void this.refreshKeys()
   }
 }
 
@@ -772,13 +1140,70 @@ export function stringOf(value: unknown): string {
 }
 
 /**
- * The credential reference the section resolves against.
+ * The credential reference the section resolves against when the key list is empty.
  * @param snapshot - the current settings snapshot.
  * @returns the declared reference, else the built-in default.
  */
 export function credentialRefIn(snapshot: ConfigSnapshot): string {
   const declared = recordOf(snapshot.value)?.['apiKeyEnv']
   return typeof declared === 'string' && declared.length > 0 ? declared : TAVILY_API_KEY_ENV
+}
+
+/**
+ * The references the section's key list resolves to, in rotation order.
+ *
+ * Mirrors the host's rule exactly: a non-empty `apiKeyEnvs` wins over the legacy
+ * single `apiKeyEnv`; an empty array falls back to it. That is why an old one-key
+ * configuration opens as exactly one row instead of an empty list.
+ * @param snapshot - the current settings snapshot.
+ * @returns the effective list, never empty (the fallback reference is always one row).
+ */
+export function credentialRefsIn(snapshot: ConfigSnapshot): string[] {
+  const declared = recordOf(snapshot.value)?.['apiKeyEnvs']
+  if (Array.isArray(declared)) {
+    const refs = declared.filter((item): item is string => typeof item === 'string' && item.length > 0)
+    if (refs.length > 0) return refs
+  }
+  return [credentialRefIn(snapshot)]
+}
+
+/**
+ * Whether a reference name may be written.
+ * @param ref - the draft reference name.
+ * @returns whether it is a POSIX identifier, the only shape the credential seam
+ *   accepts (the host validates the whole list before activation).
+ */
+export function isValidCredentialRef(ref: string): boolean {
+  return POSIX_IDENTIFIER.test(ref)
+}
+
+/**
+ * The default reference name for a new row.
+ *
+ * The first row reuses `TAVILY_API_KEY` — the reference an existing single-key
+ * setup resolves against — and later rows continue `_2`, `_3`, … past any name the
+ * list already uses.
+ * @param used - reference names already present in the list.
+ * @returns the first unused default name.
+ */
+export function nextKeyRef(used: ReadonlySet<string>): string {
+  if (!used.has(TAVILY_API_KEY_ENV)) return TAVILY_API_KEY_ENV
+  let index = 2
+  while (used.has(`${TAVILY_API_KEY_ENV}_${index}`)) index += 1
+  return `${TAVILY_API_KEY_ENV}_${index}`
+}
+
+/**
+ * Compare two reference lists, order included.
+ *
+ * Rotation order is meaningful, so `[A, B]` and `[B, A]` are different lists
+ * rather than the same set.
+ * @param left - first list.
+ * @param right - second list.
+ * @returns whether they hold the same references in the same order.
+ */
+function sameStringList(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index])
 }
 
 /**

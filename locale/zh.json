@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Tavily 网页搜索",
-    "description": "让网页搜索走 Tavily API,并提供原生 extract / map / crawl 工具:可配置端点、结果条数、深度、限额与超时。",
+    "description": "让网页搜索走 Tavily API,并提供原生 extract / map / crawl 工具:支持多 API key 轮询、可配置端点、结果条数、深度、限额与超时。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

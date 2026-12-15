@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Tavily Web Search",
-    "description": "Searches the web through the Tavily API and adds native extract / map / crawl tools: endpoint, result budget, depth, limits and timeouts.",
+    "description": "Searches the web through the Tavily API and adds native extract / map / crawl tools: multiple API keys with round-robin rotation, endpoint, result budget, depth, limits and timeouts.",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -50,6 +50,7 @@ import type {
   TavilyTopic,
 } from './shared.ts'
 import { USER_AGENT, createToolRuntime } from './tavily-client.ts'
+import { RetryWithNextKey, TavilyKeyPool, isRetryableKeyStatus, withKeyRotation } from './key-pool.ts'
 import type { TavilyToolSettings } from './tavily-client.ts'
 import { defineExtractTool } from './tools/extract.ts'
 import { defineMapTool } from './tools/map.ts'
@@ -103,6 +104,8 @@ export {
   toCrawlValue,
 } from './tools/crawl.ts'
 export { assertToolsEnabled, capContent, createToolRuntime, TavilyToolError, USER_AGENT } from './tavily-client.ts'
+export { RetryWithNextKey, TavilyKeyPool, isRetryableKeyStatus, withKeyRotation } from './key-pool.ts'
+export type { KeyPoolSource, PooledKey, RotationPlan } from './key-pool.ts'
 export type { TavilyToolErrorCode, TavilyToolRuntime, TavilyToolRuntimeDeps, TavilyToolSettings } from './tavily-client.ts'
 export { defineCrawlTool } from './tools/crawl.ts'
 export { defineExtractTool } from './tools/extract.ts'
@@ -163,6 +166,9 @@ const TAVILY_MAX_RESULTS_CEILING = 20
 /** `YYYY-MM-DD` shape for Tavily's `start_date` / `end_date`. */
 const YYYY_MM_DD = /^\d{4}-\d{2}-\d{2}$/
 
+/** Grammar the credential seam accepts for a reference name. */
+const POSIX_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/
+
 /**
  * Plugin config. Every field is a **Volatile reference**: DSH 0.2.0 projects
  * exactly the volatile fields into the plugin's configuration form (plain fields
@@ -173,6 +179,7 @@ const YYYY_MM_DD = /^\d{4}-\d{2}-\d{2}$/
  * @typedef {Object} Config
  * @property {string} [apiKey] Literal Tavily API key; prefer `apiKeyEnv`.
  * @property {string} [apiKeyEnv] Credential reference; defaults to `TAVILY_API_KEY`.
+ * @property {string[]} [apiKeyEnvs] Credential references to rotate round-robin; when non-empty it wins over `apiKeyEnv`.
  * @property {string} [baseURL] Endpoint base; `/search` is appended.
  * @property {'basic'|'advanced'|'fast'|'ultra-fast'} [searchDepth] Tavily search depth; default `'advanced'`.
  * @property {number} [maxResults] Result count to request (1–20); default `7`.
@@ -199,6 +206,7 @@ const YYYY_MM_DD = /^\d{4}-\d{2}-\d{2}$/
 export interface Config {
   apiKey: Volatile<string | undefined>
   apiKeyEnv: Volatile<string>
+  apiKeyEnvs: Volatile<string[]>
   baseURL: Volatile<string>
   searchDepth: Volatile<TavilySearchDepth>
   maxResults: Volatile<number>
@@ -230,6 +238,7 @@ export interface Config {
 export interface PlainConfig {
   apiKey?: string
   apiKeyEnv?: string
+  apiKeyEnvs?: readonly string[]
   baseURL?: string
   searchDepth?: TavilySearchDepth
   maxResults?: number
@@ -269,6 +278,10 @@ export interface PlainConfig {
 export const Config = z.object({
   apiKey: z.string().role('secret').volatile(),
   apiKeyEnv: z.string().role('credential-ref').default(TAVILY_API_KEY_ENV).volatile(),
+  // The item pattern is the seam's reference grammar: a volatile edit bypasses
+  // `validateSection` (it updates the reference in place, without re-running
+  // apply), so the schema itself must refuse a name `credentialRef()` would.
+  apiKeyEnvs: z.array(z.string().pattern(POSIX_IDENTIFIER)).default([]).volatile(),
   baseURL: z.string().default(TAVILY_DEFAULT_BASE_URL).volatile(),
   searchDepth: z.union([...TAVILY_SEARCH_DEPTHS]).default(TAVILY_DEFAULT_SEARCH_DEPTH).volatile(),
   maxResults: z.number().step(1).min(1).max(TAVILY_MAX_RESULTS_CEILING).default(TAVILY_DEFAULT_MAX_RESULTS).volatile(),
@@ -307,6 +320,7 @@ export function readConfig(config: Config): PlainConfig {
   return {
     apiKey: config.apiKey.get(),
     apiKeyEnv: config.apiKeyEnv.get(),
+    apiKeyEnvs: config.apiKeyEnvs.get(),
     baseURL: config.baseURL.get(),
     searchDepth: config.searchDepth.get(),
     maxResults: config.maxResults.get(),
@@ -345,13 +359,17 @@ export interface TavilySearchProviderOptions
     | 'apiKey' | 'timeRange' | 'startDate' | 'endDate'
     | 'toolsEnabled' | 'extractDepth' | 'extractFormat' | 'timeoutSeconds'
     | 'contentMaxChars' | 'crawlLimit' | 'crawlMaxDepth' | 'crawlMaxBreadth' | 'mapLimit'>> {
-  /** Literal key from the section, when one was configured. */
+  /**
+   * Literal key from the section, when one was configured.
+   *
+   * It is the pool's FIRST slot (a fresh cursor starts with it), not a permanent
+   * override: with several credentials configured, rotation can move past it on a
+   * later call. Prefer `apiKeyEnvs` for multi-key setups.
+   */
   apiKey?: string
   timeRange?: TavilyTimeRange
   startDate?: string
   endDate?: string
-  /** Resolves the credential reference at search time (credential seam → environment). */
-  resolveApiKey?: () => Promise<string | undefined>
 }
 
 /**
@@ -365,6 +383,7 @@ export function toProviderOptions(config: PlainConfig): TavilySearchProviderOpti
   return {
     ...config.apiKey !== undefined && config.apiKey.length > 0 ? { apiKey: config.apiKey } : {},
     apiKeyEnv: config.apiKeyEnv ?? TAVILY_API_KEY_ENV,
+    apiKeyEnvs: config.apiKeyEnvs ?? [],
     baseURL: config.baseURL ?? TAVILY_DEFAULT_BASE_URL,
     searchDepth: config.searchDepth ?? TAVILY_DEFAULT_SEARCH_DEPTH,
     maxResults: config.maxResults ?? TAVILY_DEFAULT_MAX_RESULTS,
@@ -397,17 +416,6 @@ function credentialResolver(ctx: Context, apiKeyEnv: string): () => Promise<stri
     const ambient = launchEnvironmentOf(ctx).get(ref)
     return ambient !== undefined && ambient.value.length > 0 ? ambient.value : undefined
   }
-}
-
-/**
- * Project a section into the options one search runs with.
- * @param ctx - context supplying the credential and environment planes.
- * @param config - the currently authoritative section.
- * @returns options for one search.
- */
-function resolveOptions(ctx: Context, config: PlainConfig): TavilySearchProviderOptions {
-  const options = toProviderOptions(config)
-  return { ...options, resolveApiKey: credentialResolver(ctx, options.apiKeyEnv) }
 }
 
 /**
@@ -580,23 +588,31 @@ export class TavilySearchProvider implements WebSearchProvider {
 
   private readonly options: () => TavilySearchProviderOptions
 
+  private readonly pool: TavilyKeyPool
+
   /**
    * @param options - the options for the NEXT operation, snapshotted once at the
    *   operation's entry so one search never mixes two sections. A thunk rather
    *   than a value because the settings section can change between searches, and
    *   re-registering the provider to carry a new endpoint would show up in the
    *   seam's selection as a flicker.
+   * @param pool - the round-robin credential pool this activation shares with
+   *   its native tools.
    */
-  constructor(options: () => TavilySearchProviderOptions) {
+  constructor(options: () => TavilySearchProviderOptions, pool: TavilyKeyPool) {
     this.options = options
+    this.pool = pool
   }
 
   available(): boolean {
     const options = this.options()
-    // A key may come from the environment/credential resolver rather than a
-    // literal, so a present resolver is enough — exactly as the in-box DeepSeek
-    // provider judges availability. This check stays local: no network calls.
-    return ((options.apiKey?.length ?? 0) > 0 || options.resolveApiKey !== undefined)
+    // Availability stays a cheap local question: at least one credential source
+    // is configured and the endpoint/limit are usable. Whether the references
+    // resolve is answered per operation by the pool, never by this probe — a
+    // credential store read would make a selection probe do I/O.
+    return ((options.apiKey?.length ?? 0) > 0
+      || (options.apiKeyEnvs?.length ?? 0) > 0
+      || (options.apiKeyEnv?.length ?? 0) > 0)
       && isValidBaseUrl(options.baseURL)
       && isPositiveInteger(options.maxResults)
   }
@@ -605,21 +621,35 @@ export class TavilySearchProvider implements WebSearchProvider {
     // One snapshot for the whole operation, so a settings write landing mid-call
     // cannot mix the key of one section with the endpoint of another.
     const options = this.options()
-    const apiKey = options.apiKey ?? await options.resolveApiKey?.()
-    if (apiKey === undefined || apiKey.length === 0) {
-      throw new WebError('Tavily API key is not configured', 'WEB_PROVIDER_ERROR')
-    }
-
-    const response = await this.post(options, apiKey, buildSearchBody(request, options), signal)
-    if (!response.ok) throw new WebError(await readErrorMessage(response), 'WEB_PROVIDER_ERROR')
-
-    let payload: TavilySearchPayload
-    try {
-      payload = await response.json() as TavilySearchPayload
-    } catch (error) {
-      throw toProviderError(error, 'Tavily returned an unprocessable response body')
-    }
-    return toSearchResult(payload, options)
+    const body = buildSearchBody(request, options)
+    return withKeyRotation({
+      pool: this.pool,
+      onEmpty: () => new WebError('Tavily API key is not configured', 'WEB_PROVIDER_ERROR'),
+      onExhausted: (last, tried) => new WebError(
+        last === undefined
+          ? 'No Tavily key could be used for this search'
+          : `All ${tried} configured Tavily keys failed; last error: ${last.detail}`,
+        'WEB_PROVIDER_ERROR',
+        last === undefined ? undefined : { cause: last },
+      ),
+      attempt: async (apiKey) => {
+        const response = await this.post(options, apiKey, body, signal)
+        if (!response.ok) {
+          const message = await readErrorMessage(response)
+          // A key the service rejects is a reason to try the next slot; a
+          // request the service refuses is not.
+          if (isRetryableKeyStatus(response.status)) throw new RetryWithNextKey(response.status, message)
+          throw new WebError(message, 'WEB_PROVIDER_ERROR')
+        }
+        let payload: TavilySearchPayload
+        try {
+          payload = await response.json() as TavilySearchPayload
+        } catch (error) {
+          throw toProviderError(error, 'Tavily returned an unprocessable response body')
+        }
+        return toSearchResult(payload, options)
+      },
+    })
   }
 
   /**
@@ -668,8 +698,16 @@ async function readErrorMessage(response: Response): Promise<string> {
   const fallback = `Tavily API error (HTTP ${response.status})`
   try {
     const parsed = await response.json() as { detail?: unknown; error?: unknown; message?: unknown }
+    // Both documented shapes are read: `{"detail": "..."}` and the current
+    // `{"detail": {"error": "..."}}`; keeping only the flat form hid the reason.
     const detail = parsed.detail ?? parsed.error ?? parsed.message
-    return typeof detail === 'string' && detail.length > 0 ? detail : fallback
+    const nested = typeof detail === 'object' && detail !== null
+      ? (detail as { error?: unknown }).error
+      : undefined
+    for (const candidate of [detail, nested]) {
+      if (typeof candidate === 'string' && candidate.length > 0) return candidate
+    }
+    return fallback
   } catch (error) {
     if (isAbortError(error)) throw toProviderError(error, 'Tavily search aborted')
     return fallback
@@ -685,8 +723,10 @@ async function readErrorMessage(response: Response): Promise<string> {
 export function toToolSettings(config: PlainConfig): TavilyToolSettings {
   return {
     baseURL: config.baseURL ?? TAVILY_DEFAULT_BASE_URL,
-    ...config.apiKey !== undefined && config.apiKey.length > 0 ? { apiKey: config.apiKey } : {},
     apiKeyEnv: config.apiKeyEnv ?? TAVILY_API_KEY_ENV,
+    apiKeyEnvs: config.apiKeyEnvs !== undefined && config.apiKeyEnvs.length > 0
+      ? config.apiKeyEnvs
+      : [config.apiKeyEnv ?? TAVILY_API_KEY_ENV],
     toolsEnabled: config.toolsEnabled ?? true,
     extractDepth: config.extractDepth ?? TAVILY_DEFAULT_EXTRACT_DEPTH,
     extractFormat: config.extractFormat ?? TAVILY_DEFAULT_EXTRACT_FORMAT,
@@ -709,18 +749,33 @@ export function toToolSettings(config: PlainConfig): TavilyToolSettings {
  */
 export function apply(ctx: Context, config: Config): void {
   validateSection(readConfig(config))
+  // One pool per activation, shared by the search provider and the native tools:
+  // a call either face makes advances the same round-robin cursor, so spreading
+  // load across keys works across both surfaces instead of per-face.
+  const pool = new TavilyKeyPool(async () => {
+    const current = readConfig(config)
+    const refs = current.apiKeyEnvs !== undefined && current.apiKeyEnvs.length > 0
+      ? current.apiKeyEnvs
+      : [current.apiKeyEnv ?? TAVILY_API_KEY_ENV]
+    const entries: { key: string; ref?: string }[] = []
+    // A literal configured key sits at the pool's first slot, so a fresh cursor
+    // starts there; rotation can move past it on a later call.
+    if (current.apiKey !== undefined && current.apiKey.length > 0) entries.push({ key: current.apiKey })
+    for (const ref of refs) {
+      const value = await credentialResolver(ctx, ref)()
+      if (value !== undefined && value.length > 0) entries.push({ key: value, ref })
+    }
+    return entries
+  })
   ctx.web.registerSearchProvider(
-    new TavilySearchProvider(() => resolveOptions(ctx, readConfig(config))),
+    new TavilySearchProvider(() => toProviderOptions(readConfig(config)), pool),
   )
 
   // The tool registry is mounted by `dsh-base`; `inject: ['tools']` keeps this
   // registration pending until it exists. Each definition reads the config at
   // call entry, so `toolsEnabled: false` takes effect on the next call.
   const settings = (): TavilyToolSettings => toToolSettings(readConfig(config))
-  const runtime = createToolRuntime({
-    settings,
-    apiKey: () => credentialResolver(ctx, settings().apiKeyEnv)(),
-  })
+  const runtime = createToolRuntime({ settings, keyPool: pool })
   ctx.tools.register(defineExtractTool(runtime))
   ctx.tools.register(defineMapTool(runtime))
   ctx.tools.register(defineCrawlTool(runtime))
@@ -744,6 +799,20 @@ export function validateSection(value: PlainConfig): void {
     throw new Error(
       `${TAVILY_SETTINGS_NAMESPACE}: startDate (${value.startDate}) must not be after endDate (${value.endDate})`,
     )
+  }
+  // The credential seam brands references as POSIX identifiers and rejects an
+  // invalid name at resolve time; checking the whole list here reports the exact
+  // bad entry at activation instead of failing the first search.
+  const refs = value.apiKeyEnvs ?? []
+  for (const [index, ref] of refs.entries()) {
+    if (!POSIX_IDENTIFIER.test(ref)) {
+      throw new Error(
+        `${TAVILY_SETTINGS_NAMESPACE}: apiKeyEnvs[${index}] must be a POSIX-style environment variable name (got ${JSON.stringify(ref)})`,
+      )
+    }
+  }
+  if (new Set(refs).size !== refs.length) {
+    throw new Error(`${TAVILY_SETTINGS_NAMESPACE}: apiKeyEnvs must not repeat a reference`)
   }
 }
 

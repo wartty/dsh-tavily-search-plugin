@@ -14,6 +14,7 @@ const keys = {
   'summary.secretSet': ['key configured', '密钥已配置'],
   'summary.secretUnset': ['key not configured', '密钥未配置'],
   'summary.secretUnknown': ['key state unknown', '密钥状态未知'],
+  'summary.secretPartial': ['{configured}/{total} keys configured', '{configured}/{total} 个密钥已配置'],
   'summary.dirty': ['unsaved changes', '有未保存改动'],
   'summary.failed': ['last save did not fully apply', '上次保存未全部生效'],
   'summary.readOnly': ['read-only', '只读'],
@@ -62,6 +63,32 @@ const keys = {
   'key.source.file': ['the stored credential file', '凭证文件'],
   'key.source.unknown': ['another layer', '另一层'],
   'key.source.other': ['an outer source ({source})', '外层来源({source})'],
+  'keys.title': ['API keys', 'API 密钥'],
+  'keys.add': ['Add key', '添加密钥'],
+  'keys.hint': [
+    'Calls rotate round-robin across these references; a non-empty list wins over the single-reference setting.',
+    '这些引用之间轮询使用;非空列表优先于单引用字段。',
+  ],
+  'keys.empty': [
+    'No references listed — saving falls back to the single-reference setting.',
+    '列表为空——保存后回退到单引用字段。',
+  ],
+  'keys.removeHint': [
+    'Removing a row only stops using that reference; the stored credential is not deleted.',
+    '删除行只会停止使用该引用,不会删除已存凭证。',
+  ],
+  'keys.remove': ['Remove', '删除'],
+  'keys.remove.aria': ['Remove key entry {ref}', '删除密钥行 {ref}'],
+  'keys.ref.label': ['Reference name', '引用名'],
+  'keys.ref.hint': [
+    'POSIX identifier; the credential is stored under this name.',
+    'POSIX 标识符;凭证以该名称存储。',
+  ],
+  'keys.ref.invalid': [
+    'Use letters, digits and underscore, starting with a letter or underscore',
+    '只能使用字母、数字与下划线,且以字母或下划线开头',
+  ],
+  'keys.ref.duplicate': ['This reference is already used by another row', '该引用已被另一行使用'],
   'footer.failed': [
     'The save did not fully apply; drafts that did not land are kept — fix and retry.',
     '保存未全部生效;未落盘的草稿已保留,请修正或重试。',
@@ -69,7 +96,6 @@ const keys = {
   'footer.discard': ['Discard', '放弃'],
   'footer.save': ['Save', '保存'],
   'footer.saving': ['Saving…', '保存中…'],
-  'badge.unsaved': ['unsaved', '未保存'],
   'badge.overridden': ['overridden', '已覆盖'],
   'badge.reset': ['reset', '重置'],
   'invalid.fallback': ['Invalid value', '取值不合法'],

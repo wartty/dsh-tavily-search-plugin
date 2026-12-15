@@ -17,20 +17,27 @@
  *   9. 工具请求体（参数覆盖设置；`limit` 是配置上限而不是下限，深度/超时被夹在
  *      Tavily 区间内）；
  *  10. 工具 execute 接线：假 transport 校验路径/body/settings/signal/错误透传，
- *      再用假 `fetch` 校验 `createToolRuntime` 的 Bearer/HTTP 错误词汇/取消传播；
+ *      再用假 `fetch` 校验 `createToolRuntime` 的 key 池 Bearer/换 key/HTTP 错误
+ *      词汇/取消传播；
  *  11. 工具响应映射（extract 成功/失败分离与截断、map/crawl 过滤与 truncated）；
  *  12. 工具渲染（单个 text block、数与 URL、失败列表、无 UI 标记）与
  *      presentationMeta（形状固定且可 JSON 序列化）；
  *  13. 工具错误词汇（`TavilyToolError` 是 `HarnessError`，code 稳定）与已删除的
  *      MCP 交接导出。
+ *  14. 多 key：`Config.apiKeyEnvs` 默认值与写入期校验、`TavilyKeyPool` 的轮询/
+ *      去重/advance、`withKeyRotation` 的换 key/非换 key/空池/全失败分支，以及
+ *      provider、`apply` 注册池与工具 runtime 在 401/429/432/433 时换 key、
+ *      403 等请求级状态不换 key 的端到端行为。
  *
  * 卡片模型（lib/card-model.js，无 React）：
- *  14. 字段表与宿主 schema/词汇表是单一事实源（选项数组是同一份值），字段只存
+ *  15. 字段表与宿主 schema/词汇表是单一事实源（选项数组是同一份值），字段只存
  *      文案 key，且每个 key 在 en/zh 两张字典里都非空（字典 key 集合逐一对应）；
- *  15. 草稿校验与强转规则；
- *  16. `CardForm` 的写入器 —— 用 stub 服务驱动，回归"凭证域挂错服务"那类事故；
- *  17. 凭证三态（`unknown`）与来源层（`source`）—— "没问到/问不到"不得冒充"未配置"，
- *      只读引用要能说出是哪一层在遮蔽。
+ *  16. 草稿校验与强转规则；
+ *  17. `CardForm` 的写入器 —— 用 stub 服务驱动，回归"凭证域挂错服务"那类事故；
+ *  18. 凭证三态（`unknown`）与来源层（`source`）—— "没问到/问不到"不得冒充"未配置"，
+ *      只读引用要能说出是哪一层在遮蔽，事件重读失败不得清空已知状态；
+ *  19. 多 key 行模型 —— 默认回退行、`apiKeyEnvs` 顺序、`addKey`/`renameKey`/
+ *      `removeKey`、引用列表事务与 `describe` 64 个一批的分块读取。
  *
  * 运行前提：先 `node_modules/.bin/tsdown`（或 pnpm run build）。加 `--live` 且环境
  * 变量 TAVILY_API_KEY（或 `~/.dsh/.credentials.yaml` 里的同名条目）可用时，额外打
@@ -43,6 +50,7 @@ import { join } from 'node:path'
 
 import { HarnessError } from '@deepseek-ai/dsh-error'
 import { ToolArgsError, projectToolSchema } from '@deepseek-ai/dsh-tools'
+import { WebError } from '@deepseek-ai/dsh-web'
 
 import {
   apply,
@@ -63,6 +71,7 @@ import {
   defineMapTool,
   extractPresentationMeta,
   inject,
+  isRetryableKeyStatus,
   mapPresentationMeta,
   readConfig,
   renderCrawl,
@@ -77,6 +86,8 @@ import {
   TAVILY_TOPICS,
   TavilySearchProvider,
   TavilyToolError,
+  TavilyKeyPool,
+  RetryWithNextKey,
   toCrawlValue,
   toExtractValue,
   toMapValue,
@@ -86,6 +97,7 @@ import {
   toToolSettings,
   USER_AGENT,
   validateSection,
+  withKeyRotation,
 } from '../lib/index.js'
 import {
   booleanText,
@@ -93,10 +105,13 @@ import {
   coerceDraft,
   credentialRefIn,
   credentialRefOf,
+  credentialRefsIn,
   en,
   FIELDS,
   fieldSpec,
   isValidDraft,
+  isValidCredentialRef,
+  nextKeyRef,
   stringOf,
   zh,
 } from '../lib/card-model.js'
@@ -135,6 +150,7 @@ check(defaults.days === 0, 'schema 提供 days 默认值')
 check(defaults.includeAnswer === false, 'schema 提供 includeAnswer 默认值')
 check(defaults.snippetMaxChars === 600, 'schema 提供 snippetMaxChars 默认值')
 check(defaults.apiKeyEnv === 'TAVILY_API_KEY', 'apiKeyEnv 默认指向 TAVILY_API_KEY')
+check(Array.isArray(defaults.apiKeyEnvs) && defaults.apiKeyEnvs.length === 0, 'schema 提供 apiKeyEnvs 默认值(空数组)')
 check(Array.isArray(defaults.includeDomains) && defaults.includeDomains.length === 0, 'domain 列表默认空数组')
 check(defaults.timeRange === undefined && defaults.startDate === undefined, '无默认的时间窗字段保持未设置')
 check(defaults.toolsEnabled === true, 'schema 提供 toolsEnabled 默认值(开启)')
@@ -155,6 +171,7 @@ throws(() => Config({ snippetMaxChars: 4 }), 'snippetMaxChars 过小被拒绝')
 throws(() => Config({ startDate: '2026/01/01' }), '非 YYYY-MM-DD 日期被拒绝')
 throws(() => Config({ chunksPerSource: 4 }), 'chunksPerSource 超范围被拒绝')
 throws(() => Config({ toolsEnabled: 'yes' }), 'toolsEnabled 只接受 boolean')
+throws(() => Config({ apiKeyEnvs: [1] }), 'apiKeyEnvs 只接受字符串数组')
 throws(() => Config({ extractDepth: 'deep' }), '非法 extractDepth 被拒绝')
 throws(() => Config({ extractFormat: 'html' }), '非法 extractFormat 被拒绝')
 throws(() => Config({ timeoutSeconds: 4 }), 'timeoutSeconds 低于下限被拒绝')
@@ -173,8 +190,11 @@ const base = project({})
 check(base.maxResults === 7 && base.searchDepth === 'advanced', '投影保留默认值')
 check(base.apiKey === undefined, '未配置字面 key 时投影不含 apiKey')
 check(base.apiKeyEnv === 'TAVILY_API_KEY', '投影带出 credential 引用')
+check(sameJson(base.apiKeyEnvs, []), '缺省时 apiKeyEnvs 投影为空数组')
+check(!('resolveApiKey' in base), 'provider 选项不再含 resolveApiKey(key 池接管)')
 check(project({ apiKey: '' }).apiKey === undefined, '空字符串字面 key 视为未设置')
 check(project({ apiKey: 'tvly-x' }).apiKey === 'tvly-x', '字面 key 被投影')
+check(sameJson(project({ apiKeyEnvs: ['KEY_A', 'KEY_B'] }).apiKeyEnvs, ['KEY_A', 'KEY_B']), 'apiKeyEnvs 被投影')
 check(project({ timeRange: 'week' }).timeRange === 'week', 'timeRange 被投影')
 check(project({ snippetMaxChars: 120 }).snippetMaxChars === 120, 'snippetMaxChars 被投影')
 check(!Object.hasOwn(base, 'useMcp'), 'toProviderOptions 不再含 useMcp')
@@ -235,6 +255,7 @@ check(TAVILY_SETTINGS_NAMESPACE === 'web-search-tavily', '命名空间保持 web
 const TOOL_SETTINGS_DEFAULTS = {
   baseURL: 'https://api.tavily.com',
   apiKeyEnv: 'TAVILY_API_KEY',
+  apiKeyEnvs: ['TAVILY_API_KEY'],
   toolsEnabled: true,
   extractDepth: 'basic',
   extractFormat: 'markdown',
@@ -264,6 +285,7 @@ check(
   sameFields(configuredToolSettings, {
     baseURL: 'https://api.tavily.com',
     apiKeyEnv: 'MY_TAVILY_KEY',
+    apiKeyEnvs: ['MY_TAVILY_KEY'],
     toolsEnabled: false,
     extractDepth: 'advanced',
     extractFormat: 'text',
@@ -276,8 +298,10 @@ check(
   }),
   'toToolSettings 跟随配置覆盖',
 )
-check(!Object.hasOwn(toToolSettings({ apiKey: '' }), 'apiKey'), '空字符串字面 key 不进入工具设置')
-check(toToolSettings({ apiKey: 'tvly-x' }).apiKey === 'tvly-x', '字面 key 进入工具设置')
+check(!Object.hasOwn(defaultToolSettings, 'apiKey'), '工具设置不再含字面 apiKey(key 池接管)')
+check(sameJson(toToolSettings({ apiKeyEnvs: ['KEY_A', 'KEY_B'] }).apiKeyEnvs, ['KEY_A', 'KEY_B']), 'apiKeyEnvs 非空时工具设置原样使用')
+check(sameJson(toToolSettings({ apiKeyEnvs: [] }).apiKeyEnvs, ['TAVILY_API_KEY']), 'apiKeyEnvs 为空时回退默认引用')
+check(sameJson(toToolSettings({ apiKeyEnv: 'SINGLE_KEY' }).apiKeyEnvs, ['SINGLE_KEY']), 'apiKeyEnvs 为空时回退 [apiKeyEnv]')
 check(
   ['maxResults', 'searchDepth', 'topic', 'includeAnswer', 'days', 'timeRange', 'startDate', 'endDate',
     'includeDomains', 'excludeDomains', 'chunksPerSource', 'snippetMaxChars']
@@ -614,7 +638,7 @@ await rejectsWith(
   'transport 抛出的 TavilyToolError 原样上抛',
 )
 
-// 10b) createToolRuntime：真实 transport 的凭证、HTTP 错误词汇与取消传播（假 fetch，不联网）。
+// 10b) createToolRuntime：真实 transport 的 key 池 Bearer、HTTP 错误词汇与取消传播（假 fetch，不联网）。
 /** Run `run` while `fetch` is replaced by `impl`; records every call and always restores. */
 async function withFetch(impl, run) {
   const originalFetch = globalThis.fetch
@@ -622,7 +646,7 @@ async function withFetch(impl, run) {
   globalThis.fetch = async (url, init) => {
     const call = { url: String(url), init }
     calls.push(call)
-    return impl(call)
+    return impl(call, calls.length - 1)
   }
   try {
     return { result: await run(), calls }
@@ -635,43 +659,45 @@ const capture = async (thunk) => {
   try { return { value: await thunk() } } catch (error) { return { error } }
 }
 const jsonResponse = payload => new Response(JSON.stringify(payload), { status: 200, headers: { 'content-type': 'application/json' } })
+const statusResponse = (status, detail) => new Response(JSON.stringify({ detail }), { status })
+/** A pool over fixed plain keys, as the credential seam would resolve them. */
+const poolOf = (...keys) => new TavilyKeyPool(async () => keys.map(key => ({ key })))
+const extractReply = { results: [{ url: 'https://example.com', raw_content: 'body' }], failed_results: [] }
 
-const keylessRuntime = createToolRuntime({ settings: () => defaultToolSettings, apiKey: async () => undefined })
-await rejectsWith(
-  () => keylessRuntime.post('/extract', { urls: ['https://example.com'] }, defaultToolSettings),
-  error => error instanceof TavilyToolError && error.code === 'TAVILY_KEY_MISSING',
-  'createToolRuntime 无 key 时抛 TAVILY_KEY_MISSING',
+const singleKeyRuntime = createToolRuntime({ settings: () => defaultToolSettings, keyPool: poolOf('tvly-secret') })
+const singleKeyCall = await withFetch(
+  () => jsonResponse(extractReply),
+  () => capture(() => singleKeyRuntime.post('/extract', { urls: ['https://example.com'] }, defaultToolSettings)),
+)
+check(singleKeyCall.calls.length === 1 && singleKeyCall.calls[0].url === 'https://api.tavily.com/extract', 'createToolRuntime POST 到 {baseURL}{path}')
+check(singleKeyCall.calls[0]?.init.method === 'POST' && singleKeyCall.calls[0]?.init.redirect === 'error', 'transport 用 POST 且拒绝重定向(不让 token 重放)')
+check(singleKeyCall.calls[0]?.init.headers.authorization === 'Bearer tvly-secret', 'transport 用池里的 key 发 Bearer')
+check(singleKeyCall.calls[0]?.init.headers['user-agent'] === USER_AGENT, 'transport 带插件 User-Agent')
+check(sameJson(singleKeyCall.result.value, extractReply), 'transport 返回解码后的 JSON')
+
+const emptyPoolRuntime = createToolRuntime({ settings: () => defaultToolSettings, keyPool: poolOf() })
+const emptyPoolCall = await capture(() => emptyPoolRuntime.post('/extract', {}, defaultToolSettings))
+check(
+  emptyPoolCall.error instanceof TavilyToolError
+  && emptyPoolCall.error.code === 'TAVILY_KEY_MISSING'
+  && emptyPoolCall.error.message.includes('TAVILY_API_KEY'),
+  'createToolRuntime 空池时抛 TAVILY_KEY_MISSING 且消息含 references',
 )
 
-const literalSettings = { ...defaultToolSettings, apiKey: 'tvly-literal' }
-const literalKeyRuntime = createToolRuntime({
-  settings: () => literalSettings,
-  apiKey: async () => { throw new Error('字面 key 存在时不应再解析凭证引用') },
-})
-const literalKeyCall = await withFetch(
-  () => jsonResponse({ results: [{ url: 'https://example.com', raw_content: 'body' }], failed_results: [] }),
-  () => capture(() => literalKeyRuntime.post('/extract', { urls: ['https://example.com'] }, literalSettings)),
-)
-check(literalKeyCall.calls.length === 1 && literalKeyCall.calls[0].url === 'https://api.tavily.com/extract', 'createToolRuntime POST 到 {baseURL}{path}')
-check(literalKeyCall.calls[0]?.init.method === 'POST' && literalKeyCall.calls[0]?.init.redirect === 'error', 'transport 用 POST 且拒绝重定向(不让 token 重放)')
-check(literalKeyCall.calls[0]?.init.headers.authorization === 'Bearer tvly-literal', 'transport 用字面 key 发 Bearer')
-check(literalKeyCall.calls[0]?.init.headers['user-agent'] === USER_AGENT, 'transport 带插件 User-Agent')
-check(sameJson(literalKeyCall.result.value, { results: [{ url: 'https://example.com', raw_content: 'body' }], failed_results: [] }), 'transport 返回解码后的 JSON')
-
-const keyedRuntime = createToolRuntime({ settings: () => defaultToolSettings, apiKey: async () => 'tvly-secret' })
-const httpErrorCall = await withFetch(
-  () => new Response(JSON.stringify({ detail: 'quota exceeded' }), { status: 429 }),
-  () => capture(() => keyedRuntime.post('/extract', {}, defaultToolSettings)),
+const badRequestCall = await withFetch(
+  () => statusResponse(400, 'bad request'),
+  () => capture(() => singleKeyRuntime.post('/extract', {}, defaultToolSettings)),
 )
 check(
-  httpErrorCall.result.error instanceof TavilyToolError
-  && httpErrorCall.result.error.code === 'TAVILY_HTTP_ERROR'
-  && httpErrorCall.result.error.message.includes('quota exceeded'),
-  'HTTP 非 2xx → TAVILY_HTTP_ERROR 并保留响应 detail',
+  badRequestCall.calls.length === 1
+  && badRequestCall.result.error instanceof TavilyToolError
+  && badRequestCall.result.error.code === 'TAVILY_HTTP_ERROR'
+  && badRequestCall.result.error.message.includes('bad request'),
+  '非 401/429/432/433 的 HTTP 错误不换 key，抛 TAVILY_HTTP_ERROR 并保留 detail',
 )
 const badBodyCall = await withFetch(
   () => new Response('not json', { status: 200 }),
-  () => capture(() => keyedRuntime.post('/extract', {}, defaultToolSettings)),
+  () => capture(() => singleKeyRuntime.post('/extract', {}, defaultToolSettings)),
 )
 check(
   badBodyCall.result.error instanceof TavilyToolError && badBodyCall.result.error.code === 'TAVILY_INVALID_RESPONSE',
@@ -681,7 +707,7 @@ const abortedController = new AbortController()
 abortedController.abort()
 const abortedCall = await withFetch(
   () => { throw new DOMException('aborted', 'AbortError') },
-  () => capture(() => keyedRuntime.post('/extract', {}, defaultToolSettings, abortedController.signal)),
+  () => capture(() => singleKeyRuntime.post('/extract', {}, defaultToolSettings, abortedController.signal)),
 )
 check(
   abortedCall.result.error instanceof DOMException && abortedCall.result.error.name === 'AbortError',
@@ -822,12 +848,392 @@ const hostExports = await import('../lib/index.js')
 check(!('TAVILY_MCP_TOOLS' in hostExports) && !('mcpHandoffText' in hostExports), 'MCP 交接模式的导出已删除')
 check('defineExtractTool' in hostExports && 'defineMapTool' in hostExports && 'defineCrawlTool' in hostExports, '三个工具的 define 函数作为公开 seam 导出')
 
+// ---- 14) 多 key：配置校验、轮询池与换 key ----
+check(
+  ['TavilyKeyPool', 'withKeyRotation', 'RetryWithNextKey', 'isRetryableKeyStatus']
+    .every(name => typeof hostExports[name] === 'function'),
+  '多 key 池的公开 seam 导出齐全',
+)
+
+// 14a) 配置与写入期校验（validateSection 抛普通 Error，不是 TavilyToolError）。
+const multiKeyConfig = readConfig(Config({ apiKeyEnvs: ['KEY_A', 'KEY_B'] }))
+check(sameJson(multiKeyConfig.apiKeyEnvs, ['KEY_A', 'KEY_B']), 'schema 读入 apiKeyEnvs 列表')
+validateSection({ apiKeyEnvs: ['A', '_B2', 'TAVILY_API_KEY'] })
+check(true, '合法 POSIX 标识符引用通过校验')
+for (const ref of ['1BAD', 'A-B', 'A B', '', '$KEY']) {
+  throwsWith(
+    () => validateSection({ apiKeyEnvs: [ref] }),
+    error => error.message.includes('apiKeyEnvs[0]') && error.message.includes('POSIX-style'),
+    `validateSection 拒绝非 POSIX 引用 ${JSON.stringify(ref)}（消息带下标）`,
+  )
+}
+throwsWith(
+  () => validateSection({ apiKeyEnvs: ['1BAD'] }),
+  error => error instanceof Error && !(error instanceof HarnessError),
+  'apiKeyEnvs 校验抛普通 Error（不冒充 HarnessError code 契约）',
+)
+throwsWith(
+  () => validateSection({ apiKeyEnvs: ['KEY_A', 'KEY_A'] }),
+  error => error.message.includes('must not repeat'),
+  'validateSection 拒绝重复引用',
+)
+
+// 14b) 轮询池：ordered() 的数组顺序就是轮转后的顺序，slot 只用于回写游标。
+const keysOf = entries => entries.map(entry => entry.key)
+const pool = new TavilyKeyPool(async () => [
+  { key: 'k1', ref: 'KEY_1' },
+  { key: 'k2', ref: 'KEY_2' },
+  { key: 'k3', ref: 'KEY_3' },
+])
+const poolFirst = await pool.ordered()
+check(
+  sameJson(keysOf(poolFirst), ['k1', 'k2', 'k3']) && sameJson(poolFirst.map(entry => entry.slot), [0, 1, 2]),
+  'ordered() 首次按配置顺序给出且首元素即下一次首选',
+)
+check(poolFirst[0].ref === 'KEY_1', 'ordered() 保留 credential 引用的 ref')
+pool.advance(poolFirst[0])
+const poolSecond = await pool.ordered()
+check(
+  sameJson(keysOf(poolSecond), ['k2', 'k3', 'k1']) && poolSecond[0].slot === 1,
+  'advance 后从下一 slot 轮转(数组顺序即轮转顺序)',
+)
+pool.advance(poolSecond[0])
+const poolThird = await pool.ordered()
+check(sameJson(keysOf(poolThird), ['k3', 'k1', 'k2']), '连续 advance 继续轮转')
+pool.advance(poolThird[0])
+check(sameJson(keysOf(await pool.ordered()), ['k1', 'k2', 'k3']), '轮转一圈后回到原顺序')
+
+const dedupePool = new TavilyKeyPool(async () => [
+  { key: 'k1', ref: 'KEY_1' },
+  { key: 'k1', ref: 'KEY_1_DUP' },
+  { key: 'k2', ref: 'KEY_2' },
+  { key: '', ref: 'EMPTY' },
+])
+const deduped = await dedupePool.ordered()
+check(sameJson(keysOf(deduped), ['k1', 'k2']), 'ordered() 去重相同 key 值并跳过空 key')
+check(deduped[0].ref === 'KEY_1', '去重保留首个引用的 ref')
+check(sameJson(await new TavilyKeyPool(async () => []).ordered(), []), '空来源返回空池')
+let poolResolutions = 0
+const resolvingPool = new TavilyKeyPool(async () => {
+  poolResolutions++
+  return [{ key: `k${poolResolutions}` }]
+})
+const resolvedFirst = await resolvingPool.ordered()
+const resolvedSecond = await resolvingPool.ordered()
+check(
+  poolResolutions === 2 && resolvedFirst[0].key === 'k1' && resolvedSecond[0].key === 'k2',
+  '每次 ordered() 重新解析 key(不缓存凭证)',
+)
+
+// 14c) 换 key 的判定与信号。
+check([401, 429, 432, 433].every(isRetryableKeyStatus), '401/429/432/433 可换 key')
+check([200, 201, 400, 403, 404, 500, 0].every(status => !isRetryableKeyStatus(status)), '其它 HTTP 状态(含 403)不换 key')
+check(!isRetryableKeyStatus(403), '403 不换 key(URL 不支持,请求级)')
+const rotationSignal = new RetryWithNextKey(429, 'quota')
+check(
+  rotationSignal instanceof Error && rotationSignal.name === 'RetryWithNextKey'
+  && rotationSignal.status === 429 && rotationSignal.detail === 'quota',
+  'RetryWithNextKey 携带 status/detail',
+)
+
+// 14d) withKeyRotation 的分支。
+const rotationPool = new TavilyKeyPool(async () => [{ key: 'k1' }, { key: 'k2' }, { key: 'k3' }])
+const failoverAttempts = []
+const failoverValue = await withKeyRotation({
+  pool: rotationPool,
+  attempt: async (key, entry) => {
+    failoverAttempts.push(`${key}@${entry.slot}`)
+    if (key === 'k1') throw new RetryWithNextKey(429, 'quota-k1')
+    return key
+  },
+  onEmpty: () => new Error('no keys'),
+  onExhausted: () => new Error('all failed'),
+})
+check(failoverValue === 'k2' && sameJson(failoverAttempts, ['k1@0', 'k2@1']), 'withKeyRotation 在 RetryWithNextKey 时换下一把 key 并成功')
+check(keysOf(await rotationPool.ordered())[0] === 'k3', '换 key 成功后游标推进到成功 slot 之后')
+const nonRetryAttempts = []
+await rejectsWith(
+  () => withKeyRotation({
+    pool: new TavilyKeyPool(async () => [{ key: 'k1' }, { key: 'k2' }]),
+    attempt: async (key) => { nonRetryAttempts.push(key); throw new Error('bad request') },
+    onEmpty: () => new Error('no keys'),
+    onExhausted: () => new Error('all failed'),
+  }),
+  error => error.message === 'bad request',
+  'withKeyRotation 对非 RetryWithNextKey 错误立刻上抛',
+)
+check(sameJson(nonRetryAttempts, ['k1']), '非 retryable 错误不尝试下一把 key')
+await rejectsWith(
+  () => withKeyRotation({
+    pool: new TavilyKeyPool(async () => []),
+    attempt: async () => 'unused',
+    onEmpty: () => new Error('no keys'),
+    onExhausted: () => new Error('all failed'),
+  }),
+  error => error.message === 'no keys',
+  'withKeyRotation 空池抛 onEmpty',
+)
+let exhaustedReport
+const exhaustedAttempts = []
+await rejectsWith(
+  () => withKeyRotation({
+    pool: new TavilyKeyPool(async () => [{ key: 'k1' }, { key: 'k2' }]),
+    attempt: async (key) => {
+      exhaustedAttempts.push(key)
+      throw new RetryWithNextKey(429, `quota-${key}`)
+    },
+    onEmpty: () => new Error('no keys'),
+    onExhausted: (last, tried) => {
+      exhaustedReport = { detail: last?.detail, status: last?.status, tried }
+      return new Error('all failed')
+    },
+  }),
+  error => error.message === 'all failed',
+  'withKeyRotation 全失败抛 onExhausted',
+)
+check(
+  sameJson(exhaustedAttempts, ['k1', 'k2']) && exhaustedReport.tried === 2
+  && exhaustedReport.detail === 'quota-k2' && exhaustedReport.status === 429,
+  'onExhausted 收到最后 detail 与尝试次数',
+)
+
+// 14e) provider 的 search：429/432 换 key，403 等请求级状态不换，全失败 WEB_PROVIDER_ERROR。
+const searchPayload = { results: [{ url: 'https://a.example', title: 'A', content: 'body' }] }
+const searchProviderOptions = project({ maxResults: 2 })
+const searchProviderWith = pool => new TavilySearchProvider(() => searchProviderOptions, pool)
+const rotatingSearch = await withFetch(
+  (call, index) => index === 0 ? statusResponse(429, 'rate limited') : jsonResponse(searchPayload),
+  () => capture(() => searchProviderWith(poolOf('bad-key', 'good-key')).search({ query: 'q' })),
+)
+check(rotatingSearch.calls.length === 2, 'search 在 429 后换下一把 key')
+check(
+  rotatingSearch.calls[0]?.init.headers.authorization === 'Bearer bad-key'
+  && rotatingSearch.calls[1]?.init.headers.authorization === 'Bearer good-key',
+  'search 的两次尝试使用池中不同 key',
+)
+check(
+  sameJson(rotatingSearch.result.value?.sources, [{ url: 'https://a.example', title: 'A', snippet: 'body' }])
+  && rotatingSearch.result.value?.truncated === false,
+  '换 key 后返回归一化搜索结果',
+)
+// 432 = Key/Plan 额度用尽(官方语义),正是多 key 要救的状态。
+const quotaSearch = await withFetch(
+  (call, index) => index === 0 ? statusResponse(432, 'plan credits exhausted') : jsonResponse(searchPayload),
+  () => capture(() => searchProviderWith(poolOf('quota-key', 'next-key')).search({ query: 'q' })),
+)
+check(
+  quotaSearch.calls.length === 2
+  && quotaSearch.calls[0]?.init.headers.authorization === 'Bearer quota-key'
+  && quotaSearch.calls[1]?.init.headers.authorization === 'Bearer next-key'
+  && quotaSearch.result.value?.sources?.length === 1,
+  'search 在 432(额度用尽) 时换 key 再成功',
+)
+const exhaustedSearch = await withFetch(
+  () => statusResponse(429, 'quota exceeded'),
+  () => capture(() => searchProviderWith(poolOf('k1', 'k2')).search({ query: 'q' })),
+)
+check(exhaustedSearch.calls.length === 2, 'search 全 429 时每把 key 都尝试一次')
+check(
+  exhaustedSearch.result.error instanceof WebError && exhaustedSearch.result.error.code === 'WEB_PROVIDER_ERROR',
+  'search 全 429 → WEB_PROVIDER_ERROR',
+)
+check(
+  String(exhaustedSearch.result.error?.message).includes('All 2 configured Tavily keys failed')
+  && String(exhaustedSearch.result.error?.message).includes('last error'),
+  'search 全失败消息含尝试次数与最后错误',
+)
+const badSearch = await withFetch(
+  () => statusResponse(400, 'bad request'),
+  () => capture(() => searchProviderWith(poolOf('k1', 'k2')).search({ query: 'q' })),
+)
+check(
+  badSearch.calls.length === 1
+  && badSearch.result.error instanceof WebError
+  && badSearch.result.error.code === 'WEB_PROVIDER_ERROR'
+  && badSearch.result.error.message.includes('bad request'),
+  'search 对非 401/429/432/433 不换 key，直接 WEB_PROVIDER_ERROR 并保留 detail',
+)
+// 403 = URL is not supported(请求级,与 key 无关) → 不得换 key 重试。
+// Tavily 的错误体是嵌套的 `{ detail: { error } }`：detail 的具体原因必须保留。
+const unsupportedSearch = await withFetch(
+  () => new Response(JSON.stringify({ detail: { error: '[403] URL is not supported' } }), { status: 403 }),
+  () => capture(() => searchProviderWith(poolOf('k1', 'k2')).search({ query: 'q' })),
+)
+check(
+  unsupportedSearch.calls.length === 1
+  && unsupportedSearch.result.error instanceof WebError
+  && unsupportedSearch.result.error.code === 'WEB_PROVIDER_ERROR'
+  && unsupportedSearch.result.error.message.includes('[403] URL is not supported'),
+  'search 对 403(URL 不支持,请求级) 不换 key，且保留嵌套 detail',
+)
+const unprocessableSearch = await withFetch(
+  () => new Response('not json', { status: 200 }),
+  () => capture(() => searchProviderWith(poolOf('k1')).search({ query: 'q' })),
+)
+check(
+  unprocessableSearch.result.error instanceof WebError
+  && unprocessableSearch.result.error.code === 'WEB_PROVIDER_ERROR'
+  && unprocessableSearch.result.error.message.includes('unprocessable'),
+  'search 的 JSON 解析失败仍 WEB_PROVIDER_ERROR',
+)
+
+// 14f) apply 的池接线：字面 key 最高优先、apiKeyEnvs 顺序生效、回退 apiKeyEnv，
+// 并且搜索与原生工具共享同一个轮询池。
+function activationHarness({ patch = {}, credentials = {} } = {}) {
+  const providers = []
+  const tools = []
+  const ctx = {
+    web: { registerSearchProvider(provider) { providers.push(provider) } },
+    tools: { register(definition) { tools.push(definition) } },
+    get(name) {
+      if (name === 'credentials') return { resolve: async ref => ({ value: credentials[ref] }) }
+      if (name === 'launchEnvironment') return { get: () => undefined }
+      return undefined
+    },
+  }
+  apply(ctx, Config(patch))
+  return { provider: providers[0], tools }
+}
+const literalHarness = activationHarness({
+  patch: { apiKey: 'tvly-literal', apiKeyEnvs: ['KEY_A'] },
+  credentials: { KEY_A: 'k-env-a' },
+})
+const literalFirstSearch = await withFetch(
+  () => jsonResponse(searchPayload),
+  () => capture(() => literalHarness.provider.search({ query: 'q' })),
+)
+const literalSecondSearch = await withFetch(
+  () => jsonResponse(searchPayload),
+  () => capture(() => literalHarness.provider.search({ query: 'q' })),
+)
+check(
+  literalFirstSearch.calls.length === 1
+  && literalFirstSearch.calls[0]?.init.headers.authorization === 'Bearer tvly-literal',
+  'apply 的池把字面 key 排在第一',
+)
+check(
+  literalSecondSearch.calls.length === 1
+  && literalSecondSearch.calls[0]?.init.headers.authorization === 'Bearer k-env-a',
+  '下一次搜索轮转到 credential 引用',
+)
+const refsHarness = activationHarness({
+  patch: { apiKeyEnvs: ['KEY_A', 'KEY_B'] },
+  credentials: { KEY_A: 'k1', KEY_B: 'k2' },
+})
+const refsRotated = await withFetch(
+  (call, index) => index === 0 ? statusResponse(429, 'quota') : jsonResponse(searchPayload),
+  () => capture(() => refsHarness.provider.search({ query: 'q' })),
+)
+check(
+  refsRotated.calls.length === 2
+  && refsRotated.calls[0]?.init.headers.authorization === 'Bearer k1'
+  && refsRotated.calls[1]?.init.headers.authorization === 'Bearer k2'
+  && refsRotated.result.value?.sources?.length === 1,
+  'apply 按 apiKeyEnvs 顺序解析并在 429 时换 key',
+)
+const fallbackHarness = activationHarness({
+  patch: { apiKeyEnv: 'SINGLE_KEY' },
+  credentials: { SINGLE_KEY: 'k-single' },
+})
+const fallbackHarnessCall = await withFetch(
+  () => jsonResponse(searchPayload),
+  () => capture(() => fallbackHarness.provider.search({ query: 'q' })),
+)
+check(
+  fallbackHarnessCall.calls[0]?.init.headers.authorization === 'Bearer k-single',
+  'apiKeyEnvs 为空时 apply 回退 [apiKeyEnv]',
+)
+throws(() => activationHarness({ patch: { apiKeyEnvs: ['BAD-REF'] } }), 'apply 在激活期拒绝非法 apiKeyEnvs 引用')
+
+const sharedHarness = activationHarness({
+  patch: { apiKeyEnvs: ['KEY_A', 'KEY_B'] },
+  credentials: { KEY_A: 'shared-1', KEY_B: 'shared-2' },
+})
+const sharedSearchCall = await withFetch(
+  () => jsonResponse(searchPayload),
+  () => capture(() => sharedHarness.provider.search({ query: 'q' })),
+)
+const sharedExtract = sharedHarness.tools.find(definition => definition.name === TAVILY_TOOL_NAMES.extract)
+const sharedToolCall = await withFetch(
+  () => jsonResponse(extractReply),
+  () => capture(() => sharedExtract.execute({ urls: ['https://example.com'] }, {})),
+)
+check(
+  sharedSearchCall.calls[0]?.init.headers.authorization === 'Bearer shared-1'
+  && sharedToolCall.calls[0]?.init.headers.authorization === 'Bearer shared-2',
+  '搜索与原生工具共享同一个轮询池(一次搜索推进后工具用下一把 key)',
+)
+
+// 14g) 工具 runtime 在 429/432 时换 key；403 不换；全失败映射 TAVILY_HTTP_ERROR 并带尝试次数。
+const rotatingToolRuntime = createToolRuntime({ settings: () => defaultToolSettings, keyPool: poolOf('t1', 't2') })
+const rotatingToolCall = await withFetch(
+  (call, index) => index === 0 ? statusResponse(429, 'quota') : jsonResponse(extractReply),
+  () => capture(() => rotatingToolRuntime.post('/extract', { urls: ['https://example.com'] }, defaultToolSettings)),
+)
+check(
+  rotatingToolCall.calls.length === 2
+  && rotatingToolCall.calls[0]?.init.headers.authorization === 'Bearer t1'
+  && rotatingToolCall.calls[1]?.init.headers.authorization === 'Bearer t2',
+  '工具 transport 在 429 时换下一把 key',
+)
+check(sameJson(rotatingToolCall.result.value, extractReply), '工具换 key 后返回解码后的 JSON')
+const quotaToolCall = await withFetch(
+  (call, index) => index === 0 ? statusResponse(432, 'plan credits exhausted') : jsonResponse(extractReply),
+  () => capture(() => createToolRuntime({
+    settings: () => defaultToolSettings,
+    keyPool: poolOf('q1', 'q2'),
+  }).post('/extract', { urls: ['https://example.com'] }, defaultToolSettings)),
+)
+check(
+  quotaToolCall.calls.length === 2
+  && quotaToolCall.calls[0]?.init.headers.authorization === 'Bearer q1'
+  && quotaToolCall.calls[1]?.init.headers.authorization === 'Bearer q2',
+  '工具 transport 在 432(额度用尽) 时换下一把 key',
+)
+const unsupportedToolCall = await withFetch(
+  () => new Response(JSON.stringify({ detail: { error: '[403] URL is not supported' } }), { status: 403 }),
+  () => capture(() => createToolRuntime({
+    settings: () => defaultToolSettings,
+    keyPool: poolOf('t1', 't2'),
+  }).post('/extract', {}, defaultToolSettings)),
+)
+check(
+  unsupportedToolCall.calls.length === 1
+  && unsupportedToolCall.result.error instanceof TavilyToolError
+  && unsupportedToolCall.result.error.code === 'TAVILY_HTTP_ERROR'
+  && unsupportedToolCall.result.error.message.includes('[403] URL is not supported'),
+  '工具 transport 对 403(请求级) 不换 key，且保留嵌套 detail',
+)
+const exhaustedToolCall = await withFetch(
+  () => statusResponse(429, 'quota'),
+  () => capture(() => createToolRuntime({
+    settings: () => defaultToolSettings,
+    keyPool: poolOf('t1', 't2'),
+  }).post('/extract', {}, defaultToolSettings)),
+)
+check(
+  exhaustedToolCall.calls.length === 2
+  && exhaustedToolCall.result.error instanceof TavilyToolError
+  && exhaustedToolCall.result.error.code === 'TAVILY_HTTP_ERROR'
+  && exhaustedToolCall.result.error.message.includes('All 2 configured Tavily keys failed')
+  && exhaustedToolCall.result.error.message.includes('last error'),
+  '工具全 key 失败 → TAVILY_HTTP_ERROR 且消息含尝试次数与最后错误',
+)
+
 // ---- 搜索可用性判定 ----
-const withResolver = { ...project({}), resolveApiKey: async () => 'k' }
-check(new TavilySearchProvider(() => withResolver).available(), '有解析器时可用')
-check(new TavilySearchProvider(() => project({})).available() === false, '既无字面 key 也无解析器时不可用')
-check(new TavilySearchProvider(() => ({ ...withResolver, baseURL: 'nope' })).available() === false, '相对 URL 时不可用')
-check(new TavilySearchProvider(() => ({ ...withResolver, maxResults: 0 })).available() === false, '结果上限非法时不可用')
+// available() 仍是本地廉价判断（任一 credential 来源 + baseURL/maxResults 合法），
+// 不读凭证库：key 池在每次操作时解析。
+const availabilityPool = new TavilyKeyPool(async () => [])
+const availableWith = patch => new TavilySearchProvider(
+  () => ({ ...project({}), ...patch }),
+  availabilityPool,
+).available()
+check(availableWith({}) === true, '默认有 apiKeyEnv 引用时可用')
+check(availableWith({ apiKeyEnv: '', apiKeyEnvs: ['KEY_A'] }) === true, 'apiKeyEnvs 非空时可用')
+check(availableWith({ apiKeyEnv: '', apiKeyEnvs: [] }) === false, '无任何 credential 来源时不可用')
+check(availableWith({ apiKey: 'tvly-x', apiKeyEnv: '', apiKeyEnvs: [] }) === true, '仅字面 key 时可用')
+check(availableWith({ baseURL: 'nope' }) === false, '相对 URL 时不可用')
+check(availableWith({ maxResults: 0 }) === false, '结果上限非法时不可用')
 
 // ---- 搜索错误分类 ----
 const aborted = toProviderError(new DOMException('aborted', 'AbortError'), 'ctx')
@@ -850,11 +1256,11 @@ function liveApiKey() {
 }
 const liveKey = process.argv.includes('--live') ? liveApiKey() : undefined
 if (liveKey !== undefined) {
-  const liveOptions = {
-    ...project({ maxResults: 2 }),
-    resolveApiKey: async () => liveKey,
-  }
-  const live = new TavilySearchProvider(() => liveOptions)
+  /** A one-key pool over the live credential, the shape apply() builds for one reference. */
+  const livePool = () => new TavilyKeyPool(async () => [{ key: liveKey, ref: 'TAVILY_API_KEY' }])
+
+  // 1) 旧行为：默认配置（apiKeyEnv 引用）经池解析后真实搜索。
+  const live = new TavilySearchProvider(() => project({ maxResults: 2 }), livePool())
   // 网络故障会被收成可读的 FAIL（而不是未捕获异常），线上偶发超时也能看到汇总。
   const liveSearch = await capture(() => live.search({ query: 'DeepSeek Harness 插件开发', maxResults: 5 }))
   check(
@@ -870,8 +1276,20 @@ if (liveKey !== undefined) {
     '真实搜索结果的 URL 可用',
   )
 
+  // 2) 新增：显式 apiKeyEnvs 配置与旧行为等价（同一个 credential 引用）。
+  const envsOptions = toProviderOptions(readConfig(Config({ apiKeyEnvs: ['TAVILY_API_KEY'], maxResults: 2 })))
+  check(sameJson(envsOptions.apiKeyEnvs, ['TAVILY_API_KEY']), 'apiKeyEnvs 配置被投影为引用列表')
+  const envsLive = new TavilySearchProvider(() => envsOptions, livePool())
+  const envsSearch = await capture(() => envsLive.search({ query: 'DeepSeek Harness 插件开发', maxResults: 5 }))
+  check(
+    envsSearch.error === undefined && envsSearch.value.sources.length > 0 && envsSearch.value.sources.length <= 2,
+    envsSearch.error !== undefined
+      ? `apiKeyEnvs 配置的真实搜索失败：${envsSearch.error.message}`
+      : `apiKeyEnvs 配置的真实搜索返回 ${envsSearch.value.sources.length} 条（≤ 配置上限 2）`,
+  )
+
   // 工具走真实 createToolRuntime（真实 HTTP）；不跑 crawl（费用/耗时）。
-  const liveRuntime = createToolRuntime({ settings: () => defaultToolSettings, apiKey: async () => liveKey })
+  const liveRuntime = createToolRuntime({ settings: () => defaultToolSettings, keyPool: livePool() })
   const liveExtract = await capture(() => defineExtractTool(liveRuntime).execute({ urls: ['https://example.com'] }, {}))
   check(
     liveExtract.error === undefined && liveExtract.value.results.length >= 1 && liveExtract.value.results[0].content.length > 0,
@@ -897,7 +1315,7 @@ if (liveKey !== undefined) {
   console.log('SKIP  真实请求（加 --live 且环境变量或 ~/.dsh/.credentials.yaml 提供 TAVILY_API_KEY 时执行）')
 }
 
-// ---- 14) 卡片字段表与宿主是单一事实源 ----
+// ---- 15) 卡片字段表与宿主是单一事实源 ----
 const hostDefaults = Config({})
 const NO_SCHEMA_DEFAULT = new Set(['apiKey', 'timeRange', 'startDate', 'endDate'])
 // 文案不再内联在字段表里:每个可见字符串都经 Client locale 服务取词,所以这里
@@ -957,7 +1375,7 @@ check(
   'startDate/endDate 带各自的非法文案 key',
 )
 
-// ---- 14b) 字典本身:两种语言的 key 集合必须逐字一致(无缺翻译) ----
+// ---- 15b) 字典本身:两种语言的 key 集合必须逐字一致(无缺翻译) ----
 const enKeys = Object.keys(en).sort()
 const zhKeys = Object.keys(zh).sort()
 check(sameValues(enKeys, zhKeys), `en/zh 字典 key 集合完全一致(各 ${enKeys.length} 个 key,无缺翻译)`)
@@ -966,7 +1384,7 @@ check(
   '每个字典 key 在 en/zh 里都是非空文案',
 )
 
-// ---- 15) 草稿规则 ----
+// ---- 16) 草稿规则 ----
 const numberSpec = fieldSpec('maxResults')
 check(isValidDraft(numberSpec, '3') && !isValidDraft(numberSpec, '99') && !isValidDraft(numberSpec, 'x'), '数字草稿按上下限校验')
 check(isValidDraft(numberSpec, ''), '空草稿 = 继承 base,始终合法')
@@ -1000,16 +1418,19 @@ check(credentialRefIn({ status: 'ready', value: { apiKeyEnv: 'MY_KEY' }, user: {
 check(credentialRefIn({ status: 'ready', value: {}, user: {}, writable: true }) === 'TAVILY_API_KEY', 'credentialRefIn 回落默认引用')
 check(credentialRefOf('X') === 'X' && credentialRefOf({ ref: 'Y' }) === 'Y' && credentialRefOf({}) === undefined, 'credentialRefOf 兼容两种事件载荷')
 
-// ---- 16) 卡片写入器（stub 服务）----
+// ---- 17) 卡片写入器（stub 服务）----
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 
 /**
  * Stub the two services the form binds. The scope models a host that persists:
- * `set`/`unset` update the snapshot's user layer, which is exactly what the form
- * re-reads to confirm a write landed. Each flag injects one failure mode.
+ * `set`/`unset` update the snapshot's user layer AND re-resolve `value` from
+ * base + user (a real host re-reads after a write), which is exactly what the
+ * form re-reads to confirm a write landed. Each flag injects one failure mode.
  */
 function harness({
   configured = true,
+  configuredFor = undefined,
+  section = {},
   failSet = false,
   failDescribe = false,
   throwOnSet = false,
@@ -1017,63 +1438,88 @@ function harness({
   gate = null,
 } = {}) {
   const state = {
-    writes: [], unsets: [], describeCalls: [], setCalls: [], listeners: [], scopeDisposed: 0, remoteDisposed: 0,
+    writes: [], unsets: [], describeCalls: [], setCalls: [], order: [], listeners: [], scopeDisposed: 0, remoteDisposed: 0,
   }
-  const snapshot = {
-    status: 'ready',
-    // A real section always carries the schema's defaults, so the stub does too.
-    value: { apiKeyEnv: 'TAVILY_API_KEY', maxResults: 7, topic: 'general', toolsEnabled: true, snippetMaxChars: 600 },
-    user: {},
-    writable: true,
+  // A real section always carries the schema's defaults, so the stub does too.
+  const baseValue = {
+    apiKeyEnv: 'TAVILY_API_KEY',
+    maxResults: 7,
+    topic: 'general',
+    toolsEnabled: true,
+    snippetMaxChars: 600,
+    ...section,
   }
+  const snapshot = { status: 'ready', value: { ...baseValue }, user: {}, writable: true }
   const scope = {
     getSnapshot: () => snapshot,
     subscribe: (listener) => { state.listeners.push(listener); return () => { state.scopeDisposed++ } },
     set: async (field, value) => {
       state.writes.push([field, value])
+      state.order.push(['set', field])
       if (gate !== null) await gate
       if (throwOnSet) throw new Error('transport down')
       if (silentDrop) return
       snapshot.user = { ...snapshot.user, [field]: value }
+      // A real host re-reads the schema-resolved value after a write.
+      snapshot.value = { ...baseValue, ...snapshot.user }
     },
     unset: async (field) => {
       state.unsets.push(field)
+      state.order.push(['unset', field])
       if (gate !== null) await gate
       if (throwOnSet) throw new Error('transport down')
       if (silentDrop) return
       const next = { ...snapshot.user }
       delete next[field]
       snapshot.user = next
+      snapshot.value = { ...baseValue, ...snapshot.user }
     },
   }
   const remote = {
     $on: (event, listener) => { state.listeners.push({ event, listener }); return () => { state.remoteDisposed++ } },
     credentials: {
       describe: async (refs) => {
-        state.describeCalls.push(refs)
+        state.describeCalls.push([...refs])
+        state.order.push(['describe', [...refs]])
         if (failDescribe) throw new Error('credentials unavailable')
-        return { ok: true, value: { [refs[0]]: { configured, writable: true } } }
+        const value = {}
+        for (const ref of refs) value[ref] = { configured: configuredFor?.[ref] ?? configured, writable: true }
+        return { ok: true, value }
       },
-      set: async (ref, value) => { state.setCalls.push([ref, value]); if (failSet) throw new Error('write refused') },
+      set: async (ref, value) => {
+        state.setCalls.push([ref, value])
+        state.order.push(['credential-set', ref])
+        if (failSet) throw new Error('write refused')
+      },
     },
   }
-  return { scope, remote, state }
+  return { scope, remote, state, snapshot }
 }
+
+/** The first (and, for a legacy one-key section, the only) key row. */
+const keyRowOf = form => form.keyRows()[0]
 
 const main = harness()
 const form = new CardForm(main.scope, main.remote)
 await tick()
 check(main.state.describeCalls.length === 1 && Array.isArray(main.state.describeCalls[0]), '凭证读取用位置参数数组调用 remote.credentials.describe')
-check(main.state.describeCalls[0]?.[0] === 'TAVILY_API_KEY', '读取的引用来自 section 的 apiKeyEnv')
-check(form.keyState().configured === true, '徽标反映凭证域的 configured')
-form.editKey('tvly-x')
-check(form.keyState().dirty === true && form.shell().dirty === false, '密钥草稿只影响凭证平面,不污染设置 draft')
+check(sameJson(main.state.describeCalls[0], ['TAVILY_API_KEY']), '默认老配置只读取 1 个引用')
+check(form.keyRows().length === 1 && form.keyRows()[0].id === 'base:0:TAVILY_API_KEY', '默认老配置渲染 1 行且行 id 稳定')
+check(keyRowOf(form).configured === true, '行徽标反映凭证域的 configured')
+form.editKeyValue(keyRowOf(form).id, 'tvly-x')
+check(
+  keyRowOf(form).dirty === true && form.plan().length === 0 && form.shell().dirty === true,
+  '密钥草稿进入 dirty,但不产生设置 plan',
+)
 await form.save()
 check(
   main.state.setCalls.length === 1 && main.state.setCalls[0][0] === 'TAVILY_API_KEY' && main.state.setCalls[0][1] === 'tvly-x',
   '保存走 remote.credentials.set(ref, value)（位置参数）',
 )
-check(form.keyState().staged === '' && form.keyState().dirty === false, '保存成功后清空密钥草稿')
+check(
+  keyRowOf(form).staged === '' && keyRowOf(form).dirty === false && form.shell().dirty === false,
+  '保存成功后清空密钥草稿',
+)
 
 form.edit('maxResults', '3')
 check(form.shell().dirty === true && form.shell().invalid === false, '合法数字草稿进入 dirty')
@@ -1096,15 +1542,15 @@ check(main.state.unsets[1] === 'topic' && form.shell().dirty === false, '空文�
 form.edit('maxResults', '99')
 check(form.shell().invalid === true && form.plan()[0]?.kind === 'refused', '非法草稿标记 refused 且 shell.invalid 为真')
 const beforeMixed = { writes: main.state.writes.length, sets: main.state.setCalls.length }
-form.editKey('tvly-late')
+form.editKeyValue(keyRowOf(form).id, 'tvly-late')
 await form.save()
 check(
   main.state.writes.length === beforeMixed.writes && main.state.setCalls.length === beforeMixed.sets,
   '任一草稿非法 → 整个保存被拒(设置与凭证都不写)',
 )
-check(form.shell().failed === true && form.keyState().staged === 'tvly-late', '被拒的保存标记 failed 并保留密钥草稿')
+check(form.shell().failed === true && keyRowOf(form).staged === 'tvly-late', '被拒的保存标记 failed 并保留密钥草稿')
 form.discard()
-check(form.plan().length === 0 && form.keyState().staged === '', 'discard 同时清掉设置与密钥草稿')
+check(form.plan().length === 0 && keyRowOf(form).staged === '' && form.shell().dirty === false, 'discard 同时清掉设置与密钥草稿')
 
 // 非法日期草稿同样整批拒绝：绝不让 `2026-1-1` 走到宿主 schema 才失败
 form.edit('startDate', '2026-1-1')
@@ -1180,11 +1626,14 @@ gatedForm.dispose()
 const refusedCredential = harness({ failSet: true })
 const refusedCredentialForm = new CardForm(refusedCredential.scope, refusedCredential.remote)
 await tick()
-refusedCredentialForm.editKey('tvly-y')
+refusedCredentialForm.editKeyValue(keyRowOf(refusedCredentialForm).id, 'tvly-y')
 await refusedCredentialForm.save()
-check(refusedCredentialForm.shell().failed === true && refusedCredentialForm.keyState().staged === 'tvly-y', '凭证写入被拒时保留草稿并标记失败')
 check(
-  refusedCredentialForm.keyState().unknown === false && refusedCredentialForm.keyState().configured === true,
+  refusedCredentialForm.shell().failed === true && keyRowOf(refusedCredentialForm).staged === 'tvly-y',
+  '凭证写入被拒时保留草稿并标记失败',
+)
+check(
+  keyRowOf(refusedCredentialForm).unknown === false && keyRowOf(refusedCredentialForm).configured === true,
   '凭证写入被拒不改动 unknown/configured(拒绝只说明卡片层面的失败)',
 )
 refusedCredentialForm.dispose()
@@ -1192,14 +1641,14 @@ refusedCredentialForm.dispose()
 const readFail = harness({ failDescribe: true })
 const readFailForm = new CardForm(readFail.scope, readFail.remote)
 await tick()
-check(readFailForm.keyState().configured === false, '凭证读取失败不致命,卡片仍可用')
-check(readFailForm.keyState().unknown === true, '凭证读取失败标 unknown,而不是宣称"未配置"')
+check(keyRowOf(readFailForm).configured === false, '凭证读取失败不致命,卡片仍可用')
+check(keyRowOf(readFailForm).unknown === true, '凭证读取失败标 unknown,而不是宣称"未配置"')
 readFailForm.edit('topic', 'news')
 await readFailForm.save()
 check(JSON.stringify(readFail.state.writes) === '[["topic","news"]]', '凭证平面故障不影响设置写入')
 readFailForm.dispose()
 
-// ---- 17) 凭证三态(unknown)与来源层(source) ----
+// ---- 18) 凭证三态(unknown)与来源层(source) ----
 // 依据 reference/subsystems/credentials.md:`describe(ref)` 回答
 // `{ configured, source?, writable }`,本地提供方把由启动环境/凭证文件等只读层供值的
 // 引用报告为 `writable:false`;`source` 是 provider 定义的层 id。因此卡片必须把
@@ -1212,15 +1661,15 @@ readFailForm.dispose()
  *   `{ ok: false }`                    领域拒绝(应答 ok=false)
  *   `{ reject: true }`                 传输层 reject
  *   `{ pending: true }`                永不回答
- * 另外记录 `credentials/reference-updated` 监听器,便于 `invalidate()` 触发重读。
+ * 每次应答覆盖请求里的全部引用(多行卡片会一次读多行);另外记录
+ * `credentials/reference-updated` 监听器,便于 `invalidate()` 触发重读。
  */
 function credentialPlane({ script = [], failSet = false } = {}) {
-  const state = { describes: 0, setCalls: [], events: [], snapshotPublishes: 0 }
+  const state = { describes: 0, setCalls: [], events: [] }
   const snapshot = { status: 'ready', value: { apiKeyEnv: 'TAVILY_API_KEY' }, user: {}, writable: true }
-  const listeners = new Set()
   const scope = {
     getSnapshot: () => snapshot,
-    subscribe: (listener) => { listeners.add(listener); return () => { listeners.delete(listener) } },
+    subscribe: () => () => {},
     set: async (field, value) => { snapshot.user = { ...snapshot.user, [field]: value } },
     unset: async (field) => {
       const next = { ...snapshot.user }
@@ -1240,16 +1689,15 @@ function credentialPlane({ script = [], failSet = false } = {}) {
         if (entry.pending === true) return new Promise(() => {})
         if (entry.reject === true) throw new Error('credentials unavailable')
         if (entry.ok === false) return { ok: false, value: {} }
-        return {
-          ok: true,
-          value: {
-            [refs[0]]: {
-              configured: entry.configured,
-              writable: entry.writable,
-              ...entry.source === undefined ? {} : { source: entry.source },
-            },
-          },
+        const value = {}
+        for (const ref of refs) {
+          value[ref] = {
+            configured: entry.configured,
+            writable: entry.writable,
+            ...entry.source === undefined ? {} : { source: entry.source },
+          }
         }
+        return { ok: true, value }
       },
       set: async (ref, value) => {
         state.setCalls.push([ref, value])
@@ -1266,7 +1714,7 @@ function credentialPlane({ script = [], failSet = false } = {}) {
   }
 }
 
-/** 断言一条凭证状态,输出够诊断的差异。 */
+/** 断言一条行凭证状态,输出够诊断的差异(行状态与旧三态字段同名)。 */
 function sameCredential(actual, expected) {
   return actual.unknown === expected.unknown
     && actual.configured === expected.configured
@@ -1274,33 +1722,43 @@ function sameCredential(actual, expected) {
     && actual.source === expected.source
 }
 
-// 17.1 宿主未应答:unknown 为真,且不能把初始的 configured:false 当事实
+// 18.1 宿主未应答:unknown 为真,且不能把初始的 configured:false 当事实
 const unanswered = credentialPlane({ script: [{ pending: true }] })
 const unansweredForm = new CardForm(unanswered.scope, unanswered.remote)
-check(unansweredForm.keyState().unknown === true, '宿主未应答时 keyState().unknown 为真(首帧不宣称"未配置")')
+check(keyRowOf(unansweredForm).unknown === true, '宿主未应答时 keyRows()[0].unknown 为真(首帧不宣称"未配置")')
 await tick()
-check(unansweredForm.keyState().unknown === true && unansweredForm.keyState().configured === false, '等待应答期间保持 unknown,configured 只是"上次已知"')
+check(
+  keyRowOf(unansweredForm).unknown === true && keyRowOf(unansweredForm).configured === false,
+  '等待应答期间保持 unknown,configured 只是"上次已知"',
+)
 unansweredForm.dispose()
 
-// 17.2 describe reject:保留上次已知值,只把 unknown 置真
+// 18.2 describe reject:保留上次已知值,只把 unknown 置真
 const rejected = credentialPlane({
   script: [{ configured: true, writable: false, source: 'env' }, { reject: true }],
 })
 const rejectedForm = new CardForm(rejected.scope, rejected.remote)
 await tick()
 check(
-  sameCredential(rejectedForm.keyState(), { unknown: false, configured: true, writable: false, source: 'env' }),
+  sameCredential(keyRowOf(rejectedForm), { unknown: false, configured: true, writable: false, source: 'env' }),
   '成功应答写入 configured/writable/source 且 unknown=false',
 )
 rejected.invalidate()
 await tick()
 check(
-  sameCredential(rejectedForm.keyState(), { unknown: true, configured: true, writable: false, source: 'env' }),
+  sameCredential(keyRowOf(rejectedForm), { unknown: true, configured: true, writable: false, source: 'env' }),
   'describe reject → unknown=true 且保留上次已知的 configured/writable/source',
+)
+check(
+  keyRowOf(rejectedForm).unknown === true
+  && keyRowOf(rejectedForm).configured === true
+  && keyRowOf(rejectedForm).writable === false
+  && keyRowOf(rejectedForm).source === 'env',
+  '事件重读失败不清空已知状态(回归修复: reloadKey 保留旧 facts)',
 )
 rejectedForm.dispose()
 
-// 17.3 应答 ok:false:与 reject 同样进入 unknown,不回落成"未配置"
+// 18.3 应答 ok:false:与 reject 同样进入 unknown,不回落成"未配置"
 const notOk = credentialPlane({
   script: [{ configured: true, writable: true, source: 'file' }, { ok: false }],
 })
@@ -1309,27 +1767,34 @@ await tick()
 notOk.invalidate()
 await tick()
 check(
-  sameCredential(notOkForm.keyState(), { unknown: true, configured: true, writable: true, source: 'file' }),
+  sameCredential(keyRowOf(notOkForm), { unknown: true, configured: true, writable: true, source: 'file' }),
   'describe 返回 ok:false → unknown=true 且保留上次已知值',
+)
+check(
+  keyRowOf(notOkForm).unknown === true
+  && keyRowOf(notOkForm).configured === true
+  && keyRowOf(notOkForm).writable === true
+  && keyRowOf(notOkForm).source === 'file',
+  'ok:false 失败不清空已知状态(回归修复)',
 )
 notOkForm.dispose()
 
-// 17.4 成功应答省略 source:必须清掉上一次报告的层,不能残留
+// 18.4 成功应答省略 source:必须清掉上一次报告的层,不能残留
 const layerCleared = credentialPlane({
   script: [{ configured: true, writable: false, source: 'env' }, { configured: false, writable: true }],
 })
 const layerClearedForm = new CardForm(layerCleared.scope, layerCleared.remote)
 await tick()
-check(layerClearedForm.keyState().source === 'env', '首次应答报告 source=env')
+check(keyRowOf(layerClearedForm).source === 'env', '首次应答报告 source=env')
 layerCleared.invalidate()
 await tick()
 check(
-  sameCredential(layerClearedForm.keyState(), { unknown: false, configured: false, writable: true, source: undefined }),
+  sameCredential(keyRowOf(layerClearedForm), { unknown: false, configured: false, writable: true, source: undefined }),
   '应答省略 source → 清掉旧层(source=undefined)且 unknown=false',
 )
 layerClearedForm.dispose()
 
-// 17.5 同值重复应答不触发多余 publish;值真变了才 publish
+// 18.5 每次应答刷新都会 publish;同值保持状态,值变化带上新 source
 const steady = credentialPlane({
   script: [
     { configured: true, writable: false, source: 'env' },
@@ -1343,44 +1808,318 @@ let credentialPublishes = 0
 steadyForm.subscribe(() => { credentialPublishes++ })
 steady.invalidate()
 await tick()
-check(credentialPublishes === 0 && steadyForm.keyState().unknown === false, '同值重复应答不触发多余 publish')
+check(
+  credentialPublishes === 1 && steadyForm.keyRows()[0].unknown === false && steadyForm.keyRows()[0].source === 'env',
+  '同值重复应答刷新一次,行状态保持(configured/source 不被清掉)',
+)
 steady.invalidate()
 await tick()
 check(
-  credentialPublishes === 1
-  && sameCredential(steadyForm.keyState(), { unknown: false, configured: true, writable: true, source: 'user-env' }),
-  '值真的变化时 publish 一次并带上新 source',
+  credentialPublishes === 2
+  && sameCredential(keyRowOf(steadyForm), { unknown: false, configured: true, writable: true, source: 'user-env' }),
+  '值真的变化时刷新并带上新 source',
 )
 steadyForm.dispose()
 
-// 17.6 凭证写入成功、随后的重读失败:写入仍算成功,但状态变 unknown
+// 18.6 凭证写入成功、随后的重读失败:写入仍算成功,但状态变 unknown
 const writeThenFail = credentialPlane({
   script: [{ configured: false, writable: true }, { reject: true }],
 })
 const writeThenFailForm = new CardForm(writeThenFail.scope, writeThenFail.remote)
 await tick()
-check(writeThenFailForm.keyState().unknown === false, '写入前先有已知状态')
-writeThenFailForm.editKey('tvly-x')
+check(keyRowOf(writeThenFailForm).unknown === false, '写入前先有已知状态')
+writeThenFailForm.editKeyValue(keyRowOf(writeThenFailForm).id, 'tvly-x')
 await writeThenFailForm.save()
 check(writeThenFail.state.setCalls.length === 1 && writeThenFail.state.setCalls[0][1] === 'tvly-x', '凭证写入发出')
 check(writeThenFailForm.shell().failed === false, '写入成功但重读失败 → save 不算失败')
 check(
-  writeThenFailForm.keyState().unknown === true && writeThenFailForm.keyState().staged === '',
+  keyRowOf(writeThenFailForm).unknown === true && keyRowOf(writeThenFailForm).staged === '',
   '重读失败 → unknown=true(不宣称"未配置"),草稿仍按写入已落盘清空',
 )
 writeThenFailForm.dispose()
 
-// 17.7 凭证写入被拒:卡片级 failed 负责呈现,凭证读取状态不被这次拒绝改动
-// (已知状态下的拒绝在 §16 的 refusedCredentialForm 上断言;这里补 unknown 状态。)
+// 18.7 凭证写入被拒:卡片级 failed 负责呈现,凭证读取状态不被这次拒绝改动
+// (已知状态下的拒绝在 §17 的 refusedCredentialForm 上断言;这里补 unknown 状态。)
 const refusedWhileUnknown = credentialPlane({ script: [{ pending: true }], failSet: true })
 const refusedWhileUnknownForm = new CardForm(refusedWhileUnknown.scope, refusedWhileUnknown.remote)
-refusedWhileUnknownForm.editKey('tvly-z')
+refusedWhileUnknownForm.editKeyValue(keyRowOf(refusedWhileUnknownForm).id, 'tvly-z')
 await refusedWhileUnknownForm.save()
 check(
-  refusedWhileUnknownForm.shell().failed === true && refusedWhileUnknownForm.keyState().unknown === true,
+  refusedWhileUnknownForm.shell().failed === true && keyRowOf(refusedWhileUnknownForm).unknown === true,
   'unknown 状态下凭证写入被拒 → shell.failed 为真,unknown 保持为真',
 )
 refusedWhileUnknownForm.dispose()
+
+// ---- 19) 多 key 行模型：默认行、引用列表、命名/改名/移除与分批读取 ----
+// 19a) 纯 helper：引用列表、默认命名、POSIX 校验。
+check(sameJson(credentialRefsIn({ value: {} }), ['TAVILY_API_KEY']), 'credentialRefsIn 空 section 回退默认引用')
+check(sameJson(credentialRefsIn({ value: { apiKeyEnv: 'MY_KEY' } }), ['MY_KEY']), 'credentialRefsIn 回退 apiKeyEnv')
+check(
+  sameJson(credentialRefsIn({ value: { apiKeyEnvs: ['KEY_A', 'KEY_B'] } }), ['KEY_A', 'KEY_B']),
+  'credentialRefsIn 非空 apiKeyEnvs 优先且保序',
+)
+check(
+  sameJson(credentialRefsIn({ value: { apiKeyEnvs: [], apiKeyEnv: 'MY_KEY' } }), ['MY_KEY']),
+  'credentialRefsIn 空 apiKeyEnvs 回退 apiKeyEnv',
+)
+check(
+  sameJson(credentialRefsIn({ value: { apiKeyEnvs: ['KEY_A', '', 'KEY_B'] } }), ['KEY_A', 'KEY_B']),
+  'credentialRefsIn 过滤空引用',
+)
+check(sameJson(credentialRefsIn({ value: { apiKeyEnvs: 'nope' } }), ['TAVILY_API_KEY']), 'credentialRefsIn 非数组回退默认引用')
+
+check(nextKeyRef(new Set()) === 'TAVILY_API_KEY', 'nextKeyRef 首个默认名')
+check(nextKeyRef(new Set(['TAVILY_API_KEY'])) === 'TAVILY_API_KEY_2', 'nextKeyRef 第二个默认名 _2')
+check(nextKeyRef(new Set(['TAVILY_API_KEY', 'TAVILY_API_KEY_2'])) === 'TAVILY_API_KEY_3', 'nextKeyRef 继续递增 _3')
+check(
+  nextKeyRef(new Set(['TAVILY_API_KEY', 'TAVILY_API_KEY_2', 'TAVILY_API_KEY_3'])) === 'TAVILY_API_KEY_4',
+  'nextKeyRef 越过已占用的连续后缀',
+)
+check(nextKeyRef(new Set(['OTHER_REF'])) === 'TAVILY_API_KEY', 'nextKeyRef 默认名未被占用时仍用 TAVILY_API_KEY')
+check(nextKeyRef(new Set(['TAVILY_API_KEY_2'])) === 'TAVILY_API_KEY', 'nextKeyRef 只跳过真正占用的名字')
+
+check(['A', '_A1', 'TAVILY_API_KEY_2'].every(isValidCredentialRef), 'isValidCredentialRef 接受 POSIX 标识符')
+check(
+  ['', '1A', 'A-B', 'A B', '$X'].every(ref => !isValidCredentialRef(ref)),
+  'isValidCredentialRef 拒绝非 POSIX 引用',
+)
+
+// 19b) 默认行与 apiKeyEnvs 顺序。
+const singleKey = harness()
+const singleKeyForm = new CardForm(singleKey.scope, singleKey.remote)
+await tick()
+check(
+  singleKeyForm.keyRows().length === 1 && singleKeyForm.keyRows()[0].ref === 'TAVILY_API_KEY',
+  '旧单 key 配置打开为 1 行(apiKeyEnv 回退)',
+)
+check(
+  singleKeyForm.keyRows()[0].id === 'base:0:TAVILY_API_KEY' && singleKeyForm.keyRows()[0].refInvalid === false,
+  'section 行带稳定 id 且引用合法',
+)
+check(
+  ['id', 'ref', 'staged', 'dirty', 'saving', 'configured', 'source', 'writable', 'unknown', 'refInvalid', 'refDuplicate']
+    .every(field => field in singleKeyForm.keyRows()[0]),
+  'KeyRowState 暴露视图需要的全部字段',
+)
+
+const customFallback = harness({ section: { apiKeyEnv: 'CUSTOM_KEY' } })
+const customFallbackForm = new CardForm(customFallback.scope, customFallback.remote)
+await tick()
+check(
+  sameJson(customFallbackForm.keyRows().map(row => row.ref), ['CUSTOM_KEY']),
+  'apiKeyEnvs 缺失时回退 apiKeyEnv 作为唯一行的引用',
+)
+
+const orderedKeys = harness({ section: { apiKeyEnvs: ['KEY_A', 'KEY_B', 'KEY_C'] } })
+const orderedKeysForm = new CardForm(orderedKeys.scope, orderedKeys.remote)
+await tick()
+check(
+  sameJson(orderedKeysForm.keyRows().map(row => row.ref), ['KEY_A', 'KEY_B', 'KEY_C']),
+  'apiKeyEnvs 顺序映射为行顺序(轮换顺序)',
+)
+check(new Set(orderedKeysForm.keyRows().map(row => row.id)).size === 3, '多行 id 唯一')
+check(
+  orderedKeys.state.describeCalls.length === 1 && sameJson(orderedKeys.state.describeCalls[0], ['KEY_A', 'KEY_B', 'KEY_C']),
+  '同一批引用一次性 describe(不超过 64)',
+)
+orderedKeysForm.dispose()
+customFallbackForm.dispose()
+
+// 19c) addKey / renameKey / removeKey / discard。
+const naming = harness()
+const namingForm = new CardForm(naming.scope, naming.remote)
+await tick()
+namingForm.addKey()
+check(
+  sameJson(namingForm.keyRows().map(row => row.ref), ['TAVILY_API_KEY', 'TAVILY_API_KEY_2']),
+  'addKey 自动命名第一个新行 _2',
+)
+check(namingForm.keyRows()[1].id === 'key-1' && namingForm.keyRows()[1].staged === '', 'addKey 生成稳定唯一 id 与空草稿')
+namingForm.addKey()
+check(
+  sameJson(namingForm.keyRows().map(row => row.ref), ['TAVILY_API_KEY', 'TAVILY_API_KEY_2', 'TAVILY_API_KEY_3']),
+  'addKey 继续自动命名 _3',
+)
+check(namingForm.shell().dirty === true && namingForm.shell().invalid === false, '新增行让卡片进入 dirty 且不标红')
+
+const renamedRowId = namingForm.keyRows()[1].id
+namingForm.editKeyValue(renamedRowId, 'typed')
+namingForm.renameKey(renamedRowId, 'MY_TAVILY_KEY')
+check(
+  namingForm.keyRows()[1].ref === 'MY_TAVILY_KEY' && namingForm.keyRows()[1].staged === 'typed',
+  'renameKey 改引用但保留已输入值',
+)
+check(namingForm.keyRows()[1].id === renamedRowId, 'renameKey 保持行 id 不变')
+namingForm.renameKey(renamedRowId, 'BAD-REF')
+check(
+  namingForm.keyRows()[1].refInvalid === true && namingForm.shell().invalid === true,
+  '非法引用立即标 refInvalid/shell.invalid',
+)
+const beforeBadRef = {
+  writes: naming.state.writes.length,
+  unsets: naming.state.unsets.length,
+  sets: naming.state.setCalls.length,
+}
+await namingForm.save()
+check(
+  naming.state.writes.length === beforeBadRef.writes
+  && naming.state.unsets.length === beforeBadRef.unsets
+  && naming.state.setCalls.length === beforeBadRef.sets,
+  '非法引用拒绝整批保存(设置与凭证都不写)',
+)
+check(
+  namingForm.shell().failed === true && namingForm.keyRows()[1].staged === 'typed',
+  '被拒的保存标记 failed 并保留行草稿',
+)
+namingForm.renameKey(renamedRowId, 'TAVILY_API_KEY')
+check(
+  namingForm.keyRows()[1].refDuplicate === true && namingForm.shell().invalid === true,
+  '重复引用立即标 refDuplicate/shell.invalid',
+)
+namingForm.renameKey(renamedRowId, 'MY_TAVILY_KEY')
+check(
+  namingForm.keyRows()[1].refDuplicate === false && namingForm.shell().invalid === false,
+  'renameKey 改回合法唯一引用后恢复',
+)
+namingForm.removeKey('missing-row-id')
+check(namingForm.keyRows().length === 3, 'removeKey 对未知 id 是 no-op')
+namingForm.discard()
+check(
+  sameJson(namingForm.keyRows().map(row => row.ref), ['TAVILY_API_KEY']),
+  'discard 丢弃新增/改名行,回到 section 的有效行',
+)
+check(
+  namingForm.keyRows().every(row => row.staged === '') && namingForm.shell().dirty === false,
+  'discard 清空行草稿与 dirty',
+)
+namingForm.dispose()
+
+// removeKey 只改列表,不写凭证;移除全部行后保存走 unset。
+const removal = harness()
+const removalForm = new CardForm(removal.scope, removal.remote)
+await tick()
+removalForm.addKey()
+const removedRowId = removalForm.keyRows()[1].id
+removalForm.editKeyValue(removedRowId, 'typed-then-removed')
+removalForm.removeKey(removedRowId)
+check(sameJson(removalForm.keyRows().map(row => row.ref), ['TAVILY_API_KEY']), 'removeKey 只移除该行')
+check(removal.state.setCalls.length === 0, 'removeKey 不写任何凭证')
+check(removalForm.shell().dirty === false, '删回与 section 相同的列表后不再 dirty')
+removalForm.removeKey(removalForm.keyRows()[0].id)
+check(removalForm.keyRows().length === 0 && removalForm.shell().dirty === true, '移除全部行后 keyRows 为空且 dirty')
+await removalForm.save()
+check(
+  sameJson(removal.state.unsets, ['apiKeyEnvs']) && removal.state.writes.length === 0,
+  '空列表保存走 scope.unset(apiKeyEnvs),不写空数组',
+)
+check(removal.state.setCalls.length === 0, '空列表保存不写任何凭证')
+check(
+  sameJson(removalForm.keyRows().map(row => row.ref), ['TAVILY_API_KEY']) && removalForm.shell().dirty === false,
+  'unset 成功后重新显示 section 的回退行且不再 dirty',
+)
+removalForm.dispose()
+
+// 19d) 保存事务:先写引用列表,再按行顺序写凭证,每行用 describe 确认。
+const transaction = harness()
+const transactionForm = new CardForm(transaction.scope, transaction.remote)
+await tick()
+transactionForm.addKey()
+const [transactionFirst, transactionSecond] = transactionForm.keyRows()
+transactionForm.editKeyValue(transactionFirst.id, 'first-secret')
+transactionForm.editKeyValue(transactionSecond.id, 'second-secret')
+check(transactionForm.plan().length === 0 && transactionForm.shell().dirty === true, 'key 行草稿不进入 settings plan')
+await transactionForm.save()
+check(
+  sameJson(transaction.state.writes, [['apiKeyEnvs', ['TAVILY_API_KEY', 'TAVILY_API_KEY_2']]]),
+  '保存先写 apiKeyEnvs 引用列表',
+)
+check(
+  sameJson(transaction.state.setCalls, [
+    ['TAVILY_API_KEY', 'first-secret'],
+    ['TAVILY_API_KEY_2', 'second-secret'],
+  ]),
+  '随后按行顺序写每个凭证',
+)
+const refsWriteAt = transaction.state.order.findIndex(entry => entry[0] === 'set' && entry[1] === 'apiKeyEnvs')
+const firstCredentialAt = transaction.state.order.findIndex(entry => entry[0] === 'credential-set')
+check(refsWriteAt >= 0 && firstCredentialAt > refsWriteAt, '引用列表先于凭证写入(落地的 key 一定可达)')
+check(
+  transaction.state.describeCalls.some(refs => sameJson(refs, ['TAVILY_API_KEY']))
+  && transaction.state.describeCalls.some(refs => sameJson(refs, ['TAVILY_API_KEY_2'])),
+  '每行写入后用 describe([ref]) 确认 configured',
+)
+check(
+  transactionForm.keyRows().every(row => row.staged === '' && row.dirty === false) && transactionForm.shell().dirty === false,
+  '全部成功后才清空行草稿与 dirty',
+)
+transactionForm.dispose()
+
+// 19e) 保存期间的新值保留,只清本次成功写入的旧值。
+let releaseKey = () => {}
+const keyGate = new Promise(resolve => { releaseKey = resolve })
+const gatedKeys = harness({ gate: keyGate })
+const gatedKeysForm = new CardForm(gatedKeys.scope, gatedKeys.remote)
+await tick()
+gatedKeysForm.addKey()
+gatedKeysForm.editKeyValue(gatedKeysForm.keyRows()[1].id, 'first')
+const gatedKeySave = gatedKeysForm.save()
+await tick()
+check(
+  gatedKeysForm.keyRows()[1].saving === true && gatedKeysForm.shell().saving === true,
+  '保存中行与卡片都标记 saving',
+)
+gatedKeysForm.editKeyValue(gatedKeysForm.keyRows()[1].id, 'second')
+releaseKey()
+await gatedKeySave
+check(
+  sameJson(gatedKeys.state.setCalls, [['TAVILY_API_KEY_2', 'first']])
+  && gatedKeysForm.keyRows()[1].staged === 'second',
+  '保存期间的新值保留,只清本次写入的旧值',
+)
+check(gatedKeysForm.shell().saving === false && gatedKeysForm.shell().dirty === true, '保存结束清除 saving,新值仍算未保存')
+gatedKeysForm.dispose()
+
+// 19f) describe 按 64 个一批分块：130 行 → 64/64/2。
+const manyRefs = Array.from({ length: 130 }, (_, index) => `ROTATION_KEY_${index + 1}`)
+const batched = harness({ section: { apiKeyEnvs: manyRefs } })
+const batchedForm = new CardForm(batched.scope, batched.remote)
+await tick()
+await tick()
+check(batchedForm.keyRows().length === 130, '130 行的 section 全部渲染')
+check(
+  sameJson(batched.state.describeCalls.map(batch => batch.length), [64, 64, 2]),
+  'describe 按 64 个一批分块(130 行 → 64/64/2)',
+)
+check(
+  batchedForm.keyRows().every(row => row.configured === true && row.unknown === false),
+  '分块读取的 configured 结果写回每一行',
+)
+batchedForm.dispose()
+
+// 19g) 多行混合 summary 的数据与文案（summary 由 config-card 的 keySummary 渲染）。
+const mixedSummary = harness({
+  section: { apiKeyEnvs: ['KEY_A', 'KEY_B'] },
+  configuredFor: { KEY_A: true, KEY_B: false },
+})
+const mixedSummaryForm = new CardForm(mixedSummary.scope, mixedSummary.remote)
+await tick()
+const mixedRows = mixedSummaryForm.keyRows()
+check(
+  mixedRows.length === 2 && mixedRows.filter(row => row.configured).length === 1,
+  '多行混合 configured 状态(供 summary.secretPartial 判定 1/2)',
+)
+check(mixedRows.every(row => row.unknown === false), '多行都已应答时 unknown=false')
+check(
+  ['summary.secretSet', 'summary.secretUnset', 'summary.secretUnknown', 'summary.secretPartial']
+    .every(key => hasCopy(en, key) && hasCopy(zh, key)),
+  '密钥 summary 四条文案在 en/zh 都有',
+)
+check(
+  en['summary.secretPartial'].includes('{configured}') && en['summary.secretPartial'].includes('{total}')
+  && zh['summary.secretPartial'].includes('{configured}') && zh['summary.secretPartial'].includes('{total}'),
+  '多行 summary 文案带 {configured}/{total} 占位符',
+)
+mixedSummaryForm.dispose()
 
 if (failed > 0) { console.error(`\n${failed} 项检查未通过`); process.exit(1) }
 console.log('\n全部通过')

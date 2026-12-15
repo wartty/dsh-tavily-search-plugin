@@ -85,7 +85,10 @@ export interface CredentialSummary {
  * this is the generated remote face, not the form's field API.
  */
 export interface RemoteCredentialsLike {
-  /** Ask which of `refs` hold a value; `value` is keyed by reference. */
+  /**
+   * Ask which of `refs` hold a value; `value` is keyed by reference. One call
+   * carries at most 64 references — a longer list must be chunked by the caller.
+   */
   describe(refs: readonly string[]): Promise<{
     ok: boolean
     value: Record<string, CredentialSummary | undefined>

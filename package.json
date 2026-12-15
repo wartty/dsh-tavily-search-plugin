@@ -1,6 +1,6 @@
 {
   "name": "dsh-tavily-search-plugin",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Tavily-backed (free) web search provider for the DeepSeek Harness web capability seam (ctx.web). Dual-face plugin: host registers the provider into the web seam and installs the settings namespace; client half contributes a settings card on the Settings → Plugins page.",
   "type": "module",
   "main": "./lib/index.js",

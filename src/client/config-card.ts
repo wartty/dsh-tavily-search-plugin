@@ -29,7 +29,7 @@ import React from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import { TAVILY_SETTINGS_NAMESPACE } from '../shared.ts'
 import { booleanText, CardForm, FIELDS } from './card-model.ts'
-import type { CardShell, CopyKey, FieldSpec } from './card-model.ts'
+import type { CardShell, CopyKey, FieldSpec, KeyRowState } from './card-model.ts'
 import type { ConfigFormsLike, RemoteLike, TranslateLike } from './types.ts'
 import { bindTranslate } from './translate.ts'
 
@@ -129,14 +129,9 @@ interface ConfigCardProps {
  * @returns the row element.
  */
 function summaryRow(form: CardForm, shell: CardShell, t: TranslateLike): React.ReactElement {
-  const key = form.keyState()
   const notes = [
     t('description'),
-    // The same honesty rule as the key badge: an unanswered read must not be
-    // reported as "no key configured".
-    key.unknown
-      ? t('summary.secretUnknown')
-      : key.configured ? t('summary.secretSet') : t('summary.secretUnset'),
+    keySummary(form.keyRows(), t),
     ...shell.dirty ? [t('summary.dirty')] : [],
     ...shell.failed ? [t('summary.failed')] : [],
     // `writable` is `false` in the host's initial snapshot (status 'loading'), so
@@ -146,6 +141,26 @@ function summaryRow(form: CardForm, shell: CardShell, t: TranslateLike): React.R
     ...shell.status === 'ready' && !shell.writable ? [t('summary.readOnly')] : [],
   ]
   return React.createElement('span', { className: 'dstav-summary' }, notes.join(' · '))
+}
+
+/**
+ * One phrase for the key plane's overall state.
+ *
+ * The honesty rule of the old single badge still applies per row: an unanswered
+ * read must not be reported as "no key configured", so any unknown row wins over
+ * a known one. A mixed list reports how many references resolved instead of
+ * letting one row speak for all of them.
+ * @param rows - the rendered key rows.
+ * @param t - namespace-bound translate.
+ * @returns the summary phrase.
+ */
+function keySummary(rows: readonly KeyRowState[], t: TranslateLike): string {
+  if (rows.length === 0) return t('summary.secretUnset')
+  if (rows.some(row => row.unknown)) return t('summary.secretUnknown')
+  const configured = rows.filter(row => row.configured).length
+  if (configured === 0) return t('summary.secretUnset')
+  if (configured === rows.length) return t('summary.secretSet')
+  return t('summary.secretPartial', { configured, total: rows.length })
 }
 
 /**
@@ -185,8 +200,6 @@ function ConfigCard({ t, card, view }: ConfigCardProps): React.ReactElement {
     return statusCard(t('state.loading.title'), t('state.loading.body'))
   }
 
-  const key = form.keyState()
-
   // No collapsible header: the manager's detail page already shows the plugin's
   // name and this entry's summary line above the config section, so a second
   // title with an expand step would be pure ceremony — the fields render directly
@@ -204,7 +217,9 @@ function ConfigCard({ t, card, view }: ConfigCardProps): React.ReactElement {
         { className: 'dstav-read-only', role: 'status' },
         t('readOnly.note'),
       ),
-    React.createElement(KeyField, { form, keyState: key, t }),
+    // The key list is its own plane (settings list + credential literals), so it
+    // renders as a panel ahead of the plain settings fields.
+    React.createElement(KeysPanel, { form, shell, t }),
     // Field order is the model's; every row renders its own declaration and
     // routes edits back into the staged form.
     FIELDS.map(spec => React.createElement(FieldRow, {
@@ -214,7 +229,7 @@ function ConfigCard({ t, card, view }: ConfigCardProps): React.ReactElement {
       shell,
       t,
     })),
-    footer(shell, form, key.dirty, t),
+    footer(shell, form, t),
   )
 }
 
@@ -222,17 +237,18 @@ function ConfigCard({ t, card, view }: ConfigCardProps): React.ReactElement {
 type KeyStatus = 'saving' | 'dirty' | 'unknown' | 'set' | 'unset'
 
 /**
- * Which state the badge reports, most transient first: what the user is doing right
- * now (`saving`, `dirty`) outranks what the host last said, and an unverified
- * `unknown` outranks both known states because it must not be presented as a fact.
- * @param key - the credential state.
+ * Which state one row's badge reports, most transient first: what the user is
+ * doing right now (`saving`, `dirty`) outranks what the host last said, and an
+ * unverified `unknown` outranks both known states because it must not be
+ * presented as a fact.
+ * @param row - the row's state.
  * @returns the status.
  */
-function keyStatus(key: ReturnType<CardForm['keyState']>): KeyStatus {
-  if (key.saving) return 'saving'
-  if (key.dirty) return 'dirty'
-  if (key.unknown) return 'unknown'
-  return key.configured ? 'set' : 'unset'
+function keyStatus(row: KeyRowState): KeyStatus {
+  if (row.saving) return 'saving'
+  if (row.dirty) return 'dirty'
+  if (row.unknown) return 'unknown'
+  return row.configured ? 'set' : 'unset'
 }
 
 /** Copy key per status. */
@@ -260,80 +276,199 @@ const STATUS_TONE: Record<KeyStatus, string> = {
   unset: 'outline',
 }
 
-/** Props of {@link KeyField}. */
-interface KeyFieldProps {
+/** Props of {@link KeysPanel}. */
+interface KeysPanelProps {
   form: CardForm
-  /**
-   * The credential plane's state. Spelled `keyState`, not `key`: React reserves
-   * the `key` prop name and would swallow the value as a reconciliation hint.
-   */
-  keyState: ReturnType<CardForm['keyState']>
+  /** The card-wide projection (locks the controls during a save). */
+  shell: CardShell
   /** Namespace-bound translate. */
   t: TranslateLike
 }
 
 /**
- * The API-key control. It reads and writes the credentials domain, not the
- * settings document, so the literal never rides a settings response.
+ * The API-key list: one row per credential reference plus the add control.
  *
- * A component rather than a render helper so it can own its `useId`: an id has
- * to be derived from a hook, and a hook called from a helper that the card only
- * reaches past its early returns would change the card's hook count between
- * renders.
- * @param props - the form controller, the credential state and translate.
- * @returns the control row.
+ * The LIST belongs to the settings document while each literal belongs to the
+ * credential domain, so the panel owns two independent affordances: row
+ * add/remove/rename edits the list, the value boxes stage credentials. Removing a
+ * row only drops it from the list — the copy under it says so, because a user
+ * deleting a row must not be surprised by a deleted secret.
+ * @param props - the form controller, the card projection and translate.
+ * @returns the panel element.
  */
-function KeyField({ form, keyState: key, t }: KeyFieldProps): React.ReactElement {
-  // Instance-unique ids, so two cards in one document (a tab AND a manager row,
-  // or two plugin entries) cannot collide on `id`/`htmlFor`.
-  const inputId = React.useId()
-  const hintId = React.useId()
-  const noteId = React.useId()
-  // The badge reports what is KNOWN: while a read has not answered (or failed) the
-  // state is unknown, and "not configured" there would assert something the host
-  // never said — see `CredentialState.unknown`. Label and tone come from one
-  // derived state so the two can never drift apart.
-  const status = keyStatus(key)
-  const statusLabel = t(STATUS_COPY[status])
-  const statusClass = `dstav-badge dstav-badge-${STATUS_TONE[status]}`
-  // A read-only reference is explained, not just greyed out: `writable: false`
-  // means the credentials domain refuses UI writes because another layer supplies
-  // the value (the docs name `env`, `file`, `project-env`, `user-env`), so the user
-  // needs to know which layer to change instead of retyping the key here.
-  const readOnly = !key.unknown && !key.writable
-  const readOnlyNote = readOnly
-    ? t('key.readOnlyNote', { source: sourceLabel(key.source, t) })
-    : undefined
+function KeysPanel({ form, shell, t }: KeysPanelProps): React.ReactElement {
+  const rows = form.keyRows()
+  // Add/remove/rename write the settings LIST, so a read-only document cannot
+  // store them. The value boxes write the credential domain instead — that plane
+  // is independent, so they stay editable when only the settings document is
+  // read-only (the old single-key control had the same split).
+  const listDisabled = !shell.writable || shell.saving
+  const saving = shell.saving
   return React.createElement(
     'div',
-    { className: 'dstav-field' },
+    { className: 'dstav-keys' },
     React.createElement(
       'div',
-      { className: 'dstav-field-head' },
-      React.createElement('label', { className: 'dstav-label', htmlFor: inputId }, t('key.label')),
+      { className: 'dstav-keys-head' },
+      React.createElement('span', { className: 'dstav-keys-title' }, t('keys.title')),
+      React.createElement(
+        'button',
+        {
+          type: 'button',
+          className: 'dstav-keys-add',
+          disabled: listDisabled,
+          onClick: () => form.addKey(),
+        },
+        t('keys.add'),
+      ),
+    ),
+    React.createElement('p', { className: 'dstav-hint' }, t('keys.hint')),
+    ...rows.map((row, index) => React.createElement(KeyRow, {
+      key: row.id,
+      form,
+      row,
+      position: index,
+      listDisabled,
+      saving,
+      t,
+    })),
+    rows.length === 0
+      ? React.createElement('p', { className: 'dstav-hint' }, t('keys.empty'))
+      : null,
+    React.createElement('p', { className: 'dstav-hint' }, t('keys.removeHint')),
+  )
+}
+
+/** Props of {@link KeyRow}. */
+interface KeyRowProps {
+  form: CardForm
+  /** The row's rendered state. */
+  row: KeyRowState
+  /** Zero-based row position, used only to name an empty reference in aria copy. */
+  position: number
+  /** Whether add/remove/rename are locked (read-only document or save in flight). */
+  listDisabled: boolean
+  /** Whether a save is in flight (locks the literal too, so the plan is not raced). */
+  saving: boolean
+  /** Namespace-bound translate. */
+  t: TranslateLike
+}
+
+/**
+ * One API-key row: reference name (settings), credential value (credential
+ * domain), the host's answer as a badge, and the remove control.
+ *
+ * A component rather than a render helper so it can own its `useId` calls: an id
+ * has to be derived from a hook, and a hook called from a helper would change the
+ * card's hook count between renders. Every control is programmatically tied to
+ * its label and to the message that explains it, and the row's reference is
+ * exposed as `data-ref` so the DOM states which row a test is looking at.
+ * @param props - the controller, the row, its position and the lock flags.
+ * @returns the row element.
+ */
+function KeyRow({ form, row, position, listDisabled, saving, t }: KeyRowProps): React.ReactElement {
+  // Instance-unique ids, so two cards in one document (a manager row AND a
+  // detail page, or two plugin entries) cannot collide on `id`/`htmlFor`.
+  const refInputId = React.useId()
+  const refMessageId = React.useId()
+  const valueInputId = React.useId()
+  const valueMessageId = React.useId()
+  const noteId = React.useId()
+  // The badge reports what is KNOWN: a read that has not answered (or failed) is
+  // `unknown`, and "not configured" there would assert something the host never
+  // said. Label and tone come from one derived state so they cannot drift.
+  const status = keyStatus(row)
+  const statusLabel = t(STATUS_COPY[status])
+  const statusClass = `dstav-badge dstav-badge-${STATUS_TONE[status]}`
+  // A bad reference name is refused at Save, so it reports its own message and
+  // flags the control instead of only disabling the footer button.
+  const refInvalid = row.refInvalid || row.refDuplicate
+  const refMessage = row.refInvalid
+    ? t('keys.ref.invalid')
+    : row.refDuplicate ? t('keys.ref.duplicate') : t('keys.ref.hint')
+  // A read-only reference is explained, not just greyed out: `writable: false`
+  // means the credentials domain refuses UI writes because another layer supplies
+  // the value (the docs name `env`, `file`, `project-env`, `user-env`), so the
+  // user needs to know which layer to change instead of retyping the key here.
+  const readOnly = !row.unknown && !row.writable
+  const readOnlyNote = readOnly
+    ? t('key.readOnlyNote', { source: sourceLabel(row.source, t) })
+    : undefined
+  // The remove button's accessible name names the row: several "Remove" buttons
+  // in one list would otherwise be indistinguishable to a screen reader.
+  const removeName = row.ref.length > 0 ? row.ref : String(position + 1)
+  return React.createElement(
+    'div',
+    { className: 'dstav-keyrow', 'data-ref': row.ref },
+    React.createElement(
+      'div',
+      { className: 'dstav-keyrow-head' },
+      React.createElement(
+        'label',
+        { className: 'dstav-keyrow-label', htmlFor: refInputId },
+        t('keys.ref.label'),
+      ),
       React.createElement(
         'span',
         { className: 'dstav-badges' },
         React.createElement('span', { className: statusClass }, statusLabel),
       ),
+      React.createElement(
+        'button',
+        {
+          type: 'button',
+          className: 'dstav-keyrow-remove',
+          'aria-label': t('keys.remove.aria', { ref: removeName }),
+          disabled: listDisabled,
+          onClick: () => form.removeKey(row.id),
+        },
+        t('keys.remove'),
+      ),
     ),
     React.createElement('input', {
-      id: inputId,
-      className: 'dstav-input',
-      type: 'password',
+      id: refInputId,
+      className: refInvalid ? 'dstav-input dstav-keyrow-ref dstav-input-invalid' : 'dstav-input dstav-keyrow-ref',
+      type: 'text',
       autoComplete: 'off',
-      placeholder: key.configured ? t('key.placeholder.replace') : t('key.placeholder.enter'),
-      disabled: readOnly || key.saving,
-      value: key.staged,
-      // Every message about this control is programmatically tied to it, not merely
-      // placed under it; the read-only note joins the hint while it renders.
-      'aria-describedby': readOnly ? `${hintId} ${noteId}` : hintId,
-      onChange: (event: React.ChangeEvent<HTMLInputElement>) => form.editKey(event.target.value),
+      spellCheck: false,
+      value: row.ref,
+      disabled: listDisabled,
+      'aria-describedby': refMessageId,
+      ...refInvalid ? { 'aria-invalid': true } : {},
+      onChange: (event: React.ChangeEvent<HTMLInputElement>) => form.renameKey(row.id, event.target.value),
     }),
     React.createElement(
       'p',
-      { id: hintId, className: 'dstav-hint' },
-      t('key.hint', { ref: key.ref }),
+      { id: refMessageId, className: refInvalid ? 'dstav-invalid' : 'dstav-hint' },
+      refMessage,
+    ),
+    React.createElement(
+      'label',
+      { className: 'dstav-keyrow-label', htmlFor: valueInputId },
+      t('key.label'),
+    ),
+    React.createElement('input', {
+      id: valueInputId,
+      className: 'dstav-input dstav-keyrow-value',
+      type: 'password',
+      autoComplete: 'off',
+      spellCheck: false,
+      placeholder: row.configured ? t('key.placeholder.replace') : t('key.placeholder.enter'),
+      value: row.staged,
+      // A read-only source refuses writes for this reference, so its box is
+      // disabled even when the rest of the document is editable. A save in
+      // flight locks it too: staging a literal the plan does not know about
+      // would leave the row showing a value nobody is writing.
+      disabled: saving || readOnly,
+      // Every message about this control is programmatically tied to it; the
+      // read-only note joins the hint while it renders.
+      'aria-describedby': readOnly ? `${valueMessageId} ${noteId}` : valueMessageId,
+      onChange: (event: React.ChangeEvent<HTMLInputElement>) => form.editKeyValue(row.id, event.target.value),
+    }),
+    React.createElement(
+      'p',
+      { id: valueMessageId, className: 'dstav-hint' },
+      t('key.hint', { ref: row.ref }),
     ),
     ...readOnlyNote === undefined ? [] : [React.createElement(
       'p',
@@ -367,22 +502,18 @@ function sourceLabel(source: string | undefined, t: TranslateLike): string {
 
 /**
  * The discard/save footer.
- * @param shell - the card-wide projection.
+ * @param shell - the card-wide projection (its `dirty` already folds in the key
+ *   plane, so the key draft can be discarded and cannot be forgotten by Save).
  * @param form - the form controller.
- * @param keyDirty - whether an API-key literal is staged.
  * @param t - namespace-bound translate.
  * @returns the footer element.
  */
 function footer(
   shell: CardShell,
   form: CardForm,
-  keyDirty: boolean,
   t: TranslateLike,
 ): React.ReactElement {
-  // The key plane lives outside `staged`, so its draft counts as pending work:
-  // Discard must be able to undo it, and Save must not be blocked by an invalid
-  // settings draft while a key is waiting (the model refuses the whole save).
-  const pending = shell.dirty || keyDirty
+  const pending = shell.dirty
   return React.createElement(
     'div',
     { className: 'dstav-footer' },
@@ -432,7 +563,7 @@ interface FieldRowProps {
  * Render one settings field.
  *
  * A component rather than a render helper so it can own its `useId` calls — see
- * {@link KeyField} for why a hook in a helper would be a hook-order hazard.
+ * {@link KeyRow} for why a hook in a helper would be a hook-order hazard.
  * @param props - the form controller, the field's declaration, the card-wide
  *   projection, and translate.
  * @returns the field row.

@@ -21,12 +21,19 @@
  *   R3 配置卡片字段：MCP 引导面板与 `useMcp` 已删；`FIELDS` 21 项全部渲染出
  *      label/控件；9 个新工具字段（toolsEnabled / extractDepth / extractFormat /
  *      6 个数字字段）的控件类型、词表与越界校验
+ *   K1–K6 多 key 行列表（key-ui）：老配置 1 行（`apiKeyEnv` 兜底）；`apiKeyEnvs`
+ *      多行的顺序与逐行独立徽标；Add → TAVILY_API_KEY_2/_3、改名后 data-ref 跟随
+ *      且值保留、删除只改列表不动凭证；非法/重复引用名的 aria-invalid 与 Save
+ *      禁用；保存先写列表再逐行写值、删空走 `unset('apiKeyEnvs')` 并回退单引用
+ *      行；每行两个 label / 唯一 describedby / 删除按钮 aria-label
  *   T1 工具对话卡片：preparing / start / result 三阶段、meta 计数、truncated、
  *      失败 code、`content`/`argsRaw` 的展开体、宿主 disclosure 与本地回退、
  *      en 语言，以及 `summarize` / `detailsText` 的分支（bundle 只导出
  *      `apply`/`inject`，用注册组件做探针，见 §14h）
  *   F1 prop 撞名（owner 的 `form` 顶掉控制器 → 崩溃 + entry 被除名）
  *   F2 日期草稿必须在视图里可见地标红
+ *   F3 凭证三态逐行：一行"没问到"不冒充"未配置"，多行时 unknown 优先于部分计数
+ *   F7 只读引用按行解释来源层；多行时只影响被遮蔽的那一行
  *   F5 根元素不是 `li`
  *   F6 加载期 summary 不得谎报"只读"
  *   F8 label/aria-describedby 的程序化关联、实例内唯一 id、双卡片不撞 id
@@ -291,6 +298,9 @@ check(
 
 const DEFAULTS = Object.freeze({
   apiKeyEnv: 'TAVILY_API_KEY',
+  // Host schema default: an empty list means "fall back to the legacy single
+  // reference", which is why an old entry opens as exactly one key row.
+  apiKeyEnvs: [],
   baseURL: 'https://api.tavily.com',
   maxResults: 7,
   searchDepth: 'advanced',
@@ -316,12 +326,15 @@ const DEFAULTS = Object.freeze({
  * @param credential 凭证域的应答剧本：`{ configured, writable, source? }` 成功应答、
  *   `'reject'` 传输层拒绝、`'ok-false'` 领域拒绝、`'pending'` 永不回答。
  *   可在两次读取之间改写 `harness.state.credential`，再用 `harness.invalidate()` 触发重读。
+ * @param credentials 按引用名覆盖上述剧本（多 key 卡片逐行不同状态）；未列出的
+ *   引用回落 `credential`。`describe` 一次可带多个引用，必须逐个应答。
  */
 function createHarness({
   locale = 'zh',
   snapshot: snapshotOverrides = {},
   services = true,
   credential = { configured: true, writable: true },
+  credentials = {},
 } = {}) {
   const state = {
     registrations: [],
@@ -329,9 +342,12 @@ function createHarness({
     dictionaries: new Map(),
     listeners: new Set(),
     setCalls: [],
+    /** 写入的**时间顺序**（settings 与 credential 混在一个列表里，用于断言"列表先落、值后落"）。 */
+    ops: [],
     locale,
     credentialWrites: [],
     credential,
+    credentials: { ...credentials },
     describeCalls: 0,
     credentialEvents: [],
   }
@@ -356,15 +372,25 @@ function createHarness({
     },
     async set(field, value) {
       state.setCalls.push([field, value])
+      state.ops.push({ kind: 'settings', op: 'set', field, value })
       snapshot.user = { ...snapshot.user, [field]: value }
       snapshot.value = { ...snapshot.value, [field]: value }
       publish()
     },
     async unset(field) {
       state.setCalls.push([field, undefined])
-      const next = { ...snapshot.user }
-      delete next[field]
-      snapshot.user = next
+      state.ops.push({ kind: 'settings', op: 'unset', field })
+      const nextUser = { ...snapshot.user }
+      delete nextUser[field]
+      snapshot.user = nextUser
+      // The host re-resolves the effective value after an override is cleared:
+      // `apiKeyEnvs` falls back to the schema default `[]`, which the model reads
+      // as "one row for the legacy apiKeyEnv". Keeping the old value would pin
+      // the cleared list on screen forever.
+      const nextValue = { ...snapshot.value }
+      if (Object.hasOwn(DEFAULTS, field)) nextValue[field] = DEFAULTS[field]
+      else delete nextValue[field]
+      snapshot.value = nextValue
       publish()
     },
   }
@@ -378,23 +404,33 @@ function createHarness({
     credentials: {
       async describe(refs) {
         state.describeCalls++
-        const spec = state.credential
-        if (spec === 'pending') return new Promise(() => {})
-        if (spec === 'reject') throw new Error('credentials unavailable')
-        if (spec === 'ok-false') return { ok: false, value: {} }
+        // One answer per requested reference: the card batches every row it does
+        // not know yet into a single read.
+        const specs = refs.map(ref => state.credentials[ref] ?? state.credential)
+        if (specs.some(spec => spec === 'pending')) return new Promise(() => {})
+        if (specs.some(spec => spec === 'reject')) throw new Error('credentials unavailable')
+        if (specs.some(spec => spec === 'ok-false')) return { ok: false, value: {} }
         return {
           ok: true,
-          value: {
-            [refs[0]]: {
+          value: Object.fromEntries(refs.map((ref, index) => {
+            const spec = specs[index]
+            return [ref, {
               configured: spec.configured,
               writable: spec.writable,
               // 省掉 source 才是"应答里没有这个字段"，传 undefined 也一样。
               ...spec.source === undefined ? {} : { source: spec.source },
-            },
-          },
+            }]
+          })),
         }
       },
-      async set(ref, value) { state.credentialWrites.push([ref, value]) },
+      async set(ref, value) {
+        state.credentialWrites.push([ref, value])
+        state.ops.push({ kind: 'credential', ref, value })
+        // The domain now resolves this reference to a value: the confirmation
+        // `describe` that follows the write must see "configured", exactly like
+        // the real credentials service.
+        if (value.length > 0) state.credentials[ref] = { configured: true, writable: true }
+      },
     },
   }
   const configForms = {
@@ -451,6 +487,26 @@ function createHarness({
 /** 宿主合并顺序：`...kit, ...injected, ...slotInjected.props, ...ownerProps`（owner 胜出）。 */
 const mergeProps = (registration, ownerProps = {}) => ({ ...registration.options.inject(), ...ownerProps })
 
+/**
+ * 注册并挂一张卡片（宿主 ConfigFormLike 的最小替身已经就位）。
+ * @param harness - 假 cordis 上下文。
+ * @param view - `'page'`（表单体）或 `'summary'`（列表行）。
+ * @param settle - 为 true 时先等首次凭证读取落地，徽标才是最终状态。
+ * @returns 可重渲染的挂载句柄。
+ */
+async function mountCard(harness, view = 'page', { settle = true } = {}) {
+  clientModule.apply(harness.ctx)
+  if (settle) await flushMicrotasks()
+  const registration = harness.registration('plugins.item')
+  return react.mount(registration.component, mergeProps(registration, { view }))
+}
+
+/** 在**已经 apply 过**的 harness 上再挂一个视图（不再重复注册，共享同一个控制器）。 */
+function mountViewAgain(harness, view) {
+  const registration = harness.registration('plugins.item')
+  return react.mount(registration.component, mergeProps(registration, { view }))
+}
+
 /** 按 label 文案找到它指向的控件 —— 顺便验证 `htmlFor`/`id` 是通的。 */
 function controlForLabel(tree, labelText) {
   const label = findAll(tree, node => node.type === 'label' && textOf(node).trim() === labelText)[0]
@@ -471,18 +527,54 @@ function describedByIds(tree, control) {
   }))
 }
 
-/** API-key 那一行（`KeyField`），断言只在这行内部找控件/提示/只读解释。 */
-function keyFieldOf(tree) {
-  const label = findAll(tree, node => node.type === 'label' && textOf(node).trim() === 'API key')[0]
-  const input = label === undefined ? undefined : findAll(tree, node => node.props?.id === label.props?.htmlFor)[0]
-  const field = input === undefined ? undefined : findAll(tree, node => (
-    classList(node).includes('dstav-field')
-    && (node.children ?? []).some(child => isElement(child) && child.props?.id === input.props.id)
-  ))[0]
-  const children = field?.children ?? []
-  const pick = name => children.find(child => isElement(child) && classList(child).includes(name))
-  return { label, input, field, hint: pick('dstav-hint'), note: pick('dstav-read-only') }
+/** `aria-describedby` 指向的节点本身（顺序同 id 列表）。 */
+const describedNodes = (tree, control) => describedByIds(tree, control).map(entry => entry.nodes[0])
+
+// ---- key 列表（key-ui）的 DOM 探针 ----
+
+/** 卡片里的 API-key 行（`.dstav-keyrow`），按渲染顺序。 */
+const keyRowNodes = tree => byClass(tree, 'dstav-keyrow')
+
+/** 按 `data-ref` 找一行（重命名后 data-ref 跟随草稿名）。 */
+const keyRowByRef = (tree, ref) => keyRowNodes(tree).find(row => row.props?.['data-ref'] === ref)
+
+/** 一行里按 class 找 input。 */
+const keyRowInput = (row, cls) => findAll(row, node => node.type === 'input' && classList(node).includes(cls))[0]
+
+/**
+ * 拆出一行 key 的可断言部件。所有检索都在这一行内，多行同卡片时互不干扰；
+ * 描述节点按 `aria-describedby` 解析，因此"提示 / 非法 / 只读解释"换了 class
+ * 也照样定位（非法态下引用名提示由 `p.dstav-invalid` 承担）。
+ * @param row - `.dstav-keyrow` 宿主节点（缺失时返回全 undefined）。
+ */
+function keyRowParts(row) {
+  const refInput = keyRowInput(row, 'dstav-keyrow-ref')
+  const valueInput = keyRowInput(row, 'dstav-keyrow-value')
+  const valueDescribed = describedNodes(row, valueInput)
+  return {
+    row,
+    ref: row?.props?.['data-ref'],
+    labels: findAll(row, node => node.type === 'label'),
+    refInput,
+    valueInput,
+    badge: findAll(row, node => classList(node).includes('dstav-badge'))[0],
+    removeButton: findAll(row, node => node.type === 'button' && classList(node).includes('dstav-keyrow-remove'))[0],
+    refMessage: describedNodes(row, refInput)[0],
+    valueHint: valueDescribed[0],
+    note: valueDescribed[1],
+    invalid: byClass(row, 'dstav-invalid')[0],
+  }
 }
+
+/** 按 `data-ref` 取一行部件。 */
+const keyPartsOf = (tree, ref) => keyRowParts(keyRowByRef(tree, ref))
+
+/** key 面板（`.dstav-keys`）里的控件。 */
+const keysAddButtonOf = tree => byClass(tree, 'dstav-keys-add')[0]
+const keysTitleOf = tree => byClass(tree, 'dstav-keys-title')[0]
+
+/** footer 的保存按钮。 */
+const saveButtonOf = tree => byClass(tree, 'dstav-save')[0]
 
 const click = node => node.props?.onClick?.({})
 const changeText = (node, value) => node.props?.onChange?.({ target: { value } })
@@ -605,6 +697,27 @@ check(
   '工具卡计数模板保留 {ok}/{failed} 占位符（插值由 bindTranslate 负责）',
 )
 
+// 多 key 文案：面板 / 引用名校验 / 部分已配置的 summary，共 12 个 key 双语齐备。
+const KEY_COPY_KEYS = [
+  'summary.secretPartial',
+  'keys.title', 'keys.add', 'keys.hint', 'keys.empty', 'keys.removeHint',
+  'keys.remove', 'keys.remove.aria', 'keys.ref.label', 'keys.ref.hint',
+  'keys.ref.invalid', 'keys.ref.duplicate',
+]
+check(
+  KEY_COPY_KEYS.every(key => typeof dictionaries?.zh?.[key] === 'string' && typeof dictionaries?.en?.[key] === 'string'),
+  `多 key ${KEY_COPY_KEYS.length} 个文案 key 在 zh/en 字典里都齐备`,
+)
+check(
+  dictionaries?.zh?.['summary.secretPartial'] === '{configured}/{total} 个密钥已配置'
+  && dictionaries?.en?.['summary.secretPartial'] === '{configured}/{total} keys configured',
+  '多 key summary 模板保留 {configured}/{total} 占位符（插值由 bindTranslate 负责）',
+)
+check(
+  !('badge.unsaved' in (dictionaries?.zh ?? {})) && !('badge.unsaved' in (dictionaries?.en ?? {})),
+  '已删除的 badge.unsaved 文案不再注册（旧单 key 头部的未保存徽标）',
+)
+
 const englishHarness = createHarness({ locale: 'en' })
 clientModule.apply(englishHarness.ctx)
 const englishItem = englishHarness.registration('plugins.item')
@@ -640,13 +753,21 @@ check(
   `R3: FIELDS 全部 ${FIELDS.length} 项都渲染出配对的 label 与控件${unpaired.length === 0 ? '' : `（缺失：${unpaired.map(spec => spec.field).join(', ')}）`}`,
 )
 const renderedLabels = findAll(fieldsView?.tree ?? [], node => node.type === 'label')
+// key 行现在是"每行两个 label"的本地列表（引用名 + 值），不再是一个 .dstav-field。
+const defaultKeyRows = keyRowNodes(fieldsView?.tree ?? [])
+check(defaultKeyRows.length === 1, `R3: 默认（老单 key 配置）只渲染 1 行 key（实际 ${defaultKeyRows.length}）`)
 check(
-  renderedLabels.length === FIELDS.length + 1,
-  `R3: 卡片渲染 ${renderedLabels.length} 个 label = 21 个字段 + API key 行`,
+  renderedLabels.length === FIELDS.length + 2 * defaultKeyRows.length,
+  `R3: 卡片渲染 ${renderedLabels.length} 个 label = 21 个字段 + 2 × ${defaultKeyRows.length} 行 key`,
 )
 check(
-  byClass(fieldsView?.tree ?? [], 'dstav-field').length === FIELDS.length + 1,
-  `R3: 卡片渲染 ${byClass(fieldsView?.tree ?? [], 'dstav-field').length} 个 .dstav-field = 21 个字段 + API key 行`,
+  byClass(fieldsView?.tree ?? [], 'dstav-field').length === FIELDS.length,
+  `R3: 卡片渲染 ${byClass(fieldsView?.tree ?? [], 'dstav-field').length} 个 .dstav-field = 21 个普通字段（key 行用 .dstav-keyrow 计数）`,
+)
+check(
+  keysTitleOf(fieldsView?.tree ?? []) !== undefined
+  && textOf(keysTitleOf(fieldsView?.tree ?? [])) === 'API 密钥',
+  'R3: 卡片顶部渲染 key 面板标题「API 密钥」',
 )
 check(
   byClass(fieldsView?.tree ?? [], 'dstav-header').length === 0
@@ -736,6 +857,299 @@ check(
   `R3: ${numericFields.length} 个数字字段的 aria-invalid / invalid 文案只在上界越界时出现${numericMismatches.length === 0 ? '' : `（${numericMismatches.join('；')}）`}`,
 )
 
+// ---- 7b) K1：老单 key 配置 → 1 行，面板结构与行内 a11y ----
+
+const keyHarness = createHarness({ locale: 'zh' })
+const keyView = await mountCard(keyHarness)
+check(keysTitleOf(keyView.tree) !== undefined, 'K1: 卡片渲染 .dstav-keys 面板')
+check(textOf(keysTitleOf(keyView.tree)) === 'API 密钥', 'K1: 面板标题是「API 密钥」')
+const addKeyButton = keysAddButtonOf(keyView.tree)
+check(
+  addKeyButton !== undefined && textOf(addKeyButton) === '添加密钥' && addKeyButton.props?.disabled === false,
+  'K1: 渲染可点的「添加密钥」按钮',
+)
+const defaultKeyRow = keyRowNodes(keyView.tree)
+check(
+  defaultKeyRow.length === 1 && defaultKeyRow[0].props?.['data-ref'] === 'TAVILY_API_KEY',
+  `K1: 老配置只渲染 1 行、data-ref=TAVILY_API_KEY（实际 ${defaultKeyRow.map(row => row.props?.['data-ref']).join(', ') || '无'}）`,
+)
+const rowK1 = keyRowParts(defaultKeyRow[0])
+check(
+  rowK1.refInput?.props?.value === 'TAVILY_API_KEY' && rowK1.refInput?.props?.type === 'text',
+  'K1: 引用名输入框显示 TAVILY_API_KEY',
+)
+check(
+  rowK1.valueInput?.props?.type === 'password'
+  && rowK1.valueInput?.props?.value === ''
+  && rowK1.valueInput?.props?.disabled === false,
+  'K1: 值输入框是 password、空值且可编辑',
+)
+check(
+  textOf(rowK1.badge) === '已配置' && classList(rowK1.badge).includes('dstav-badge-success'),
+  'K1: 行徽标报「已配置」并走 success 色调',
+)
+check(
+  rowK1.removeButton?.props?.['aria-label'] === '删除密钥行 TAVILY_API_KEY',
+  'K1: 删除按钮的 aria-label 指出是哪个引用',
+)
+check(
+  keyView.text.includes('这些引用之间轮询使用') && keyView.text.includes('删除行只会停止使用该引用'),
+  'K1: 面板给出轮询语义与「删除行不删凭证」的说明',
+)
+const legacyRefHarness = createHarness({ locale: 'zh', snapshot: { value: { ...DEFAULTS, apiKeyEnv: 'LEGACY_KEY' } } })
+const legacyRefView = await mountCard(legacyRefHarness)
+check(
+  keyRowNodes(legacyRefView.tree).length === 1
+  && keyRowNodes(legacyRefView.tree)[0].props?.['data-ref'] === 'LEGACY_KEY',
+  'K1: 老配置自定义 apiKeyEnv 也开成一行（引用名跟随）',
+)
+
+// ---- 7c) K2：apiKeyEnvs 多行 —— 顺序、逐行独立徽标、部分已配置的 summary ----
+
+const MULTI_REFS = ['K1', 'K2']
+/** 两行配置的公共快照：`apiKeyEnvs` 非空时优先于单引用字段。 */
+const multiSnapshot = () => ({ value: { ...DEFAULTS, apiKeyEnvs: [...MULTI_REFS] } })
+/** K1 已配置、K2 未配置（逐行独立徽标 + 部分已配置的 summary）。 */
+const MultiCredentials = () => ({
+  K1: { configured: true, writable: true },
+  K2: { configured: false, writable: true },
+})
+
+const multiHarness = createHarness({ locale: 'zh', snapshot: multiSnapshot(), credentials: MultiCredentials() })
+const multiView = await mountCard(multiHarness)
+const multiRows = keyRowNodes(multiView.tree)
+check(
+  JSON.stringify(multiRows.map(row => row.props?.['data-ref'])) === JSON.stringify(MULTI_REFS),
+  `K2: 两行按 apiKeyEnvs 顺序渲染（实际 ${multiRows.map(row => row.props?.['data-ref']).join(', ') || '无'}）`,
+)
+const multiK1 = keyRowParts(multiRows[0])
+const multiK2 = keyRowParts(multiRows[1])
+check(
+  textOf(multiK1.badge) === '已配置' && classList(multiK1.badge).includes('dstav-badge-success')
+  && textOf(multiK2.badge) === '未配置' && classList(multiK2.badge).includes('dstav-badge-outline'),
+  'K2: 每行徽标取自己引用的凭证状态（K1 已配置 / K2 未配置）',
+)
+const multiSummaryRow = mountViewAgain(multiHarness, 'summary')
+check(
+  multiSummaryRow.text.includes('1/2 个密钥已配置'),
+  `K2: 多行混合 → summary 报「1/2 个密钥已配置」（实际「${multiSummaryRow.text}」）`,
+)
+const multiEnglishHarness = createHarness({ locale: 'en', snapshot: multiSnapshot(), credentials: MultiCredentials() })
+await mountCard(multiEnglishHarness)
+const multiEnglishSummaryRow = mountViewAgain(multiEnglishHarness, 'summary')
+check(
+  multiEnglishSummaryRow.text.includes('1/2 keys configured'),
+  'K2 en: 多行混合 summary 是英文（1/2 keys configured）',
+)
+const priorityHarness = createHarness({
+  locale: 'zh',
+  snapshot: { value: { ...DEFAULTS, apiKeyEnv: 'LEGACY_KEY', apiKeyEnvs: ['K1'] } },
+})
+const priorityView = await mountCard(priorityHarness)
+check(
+  JSON.stringify(keyRowNodes(priorityView.tree).map(row => row.props?.['data-ref'])) === JSON.stringify(['K1']),
+  'K2: 非空 apiKeyEnvs 优先于 apiKeyEnv（只渲染列表里的行）',
+)
+
+// ---- 7d) K3：Add / 改名 / 删除 —— 行身份与暂存值 ----
+
+const editHarness = createHarness({ locale: 'zh' })
+const editView = await mountCard(editHarness)
+const addKeyRow = () => click(keysAddButtonOf(editView.tree))
+addKeyRow()
+check(
+  JSON.stringify(keyRowNodes(editView.tree).map(row => row.props?.['data-ref']))
+    === JSON.stringify(['TAVILY_API_KEY', 'TAVILY_API_KEY_2']),
+  `K3: Add 追加 TAVILY_API_KEY_2（实际 ${keyRowNodes(editView.tree).map(row => row.props?.['data-ref']).join(', ')}）`,
+)
+check(saveButtonOf(editView.tree)?.props?.disabled === false, 'K3: 新增行让草稿变脏 → Save 可点')
+addKeyRow()
+check(
+  JSON.stringify(keyRowNodes(editView.tree).map(row => row.props?.['data-ref']))
+    === JSON.stringify(['TAVILY_API_KEY', 'TAVILY_API_KEY_2', 'TAVILY_API_KEY_3']),
+  'K3: 再次 Add 追加 TAVILY_API_KEY_3',
+)
+changeText(keyRowParts(keyRowNodes(editView.tree)[1]).valueInput, 'tvly-staged')
+check(
+  textOf(keyRowParts(keyRowNodes(editView.tree)[1]).badge) === '未保存',
+  'K3: 暂存值后该行徽标转「未保存」（dirty 优先于已配置）',
+)
+changeText(keyRowParts(keyRowNodes(editView.tree)[1]).refInput, 'CUSTOM_REF')
+const renamedRow = keyPartsOf(editView.tree, 'CUSTOM_REF')
+check(
+  renamedRow.row !== undefined && renamedRow.valueInput?.props?.value === 'tvly-staged',
+  'K3: 改名后 data-ref 跟随新引用名，已输入的值保留',
+)
+click(renamedRow.removeButton)
+check(
+  keyRowNodes(editView.tree).length === 2 && keyPartsOf(editView.tree, 'CUSTOM_REF').row === undefined,
+  'K3: 删除行后该行消失',
+)
+check(editHarness.state.credentialWrites.length === 0, 'K3: 删除行不写也不删凭证（credentialWrites 保持为空）')
+while (keyRowNodes(editView.tree).length > 1) {
+  const remaining = keyRowNodes(editView.tree)
+  click(keyRowParts(remaining[remaining.length - 1]).removeButton)
+}
+check(
+  keyRowNodes(editView.tree).length === 1 && keyRowNodes(editView.tree)[0].props?.['data-ref'] === 'TAVILY_API_KEY',
+  'K3: 删回原状后行列表与文档一致',
+)
+check(saveButtonOf(editView.tree)?.props?.disabled === true, 'K3: 删回原状后草稿结算 → Save 重新禁用')
+
+// ---- 7e) K4：删空 —— keys.empty，保存走 unset(apiKeyEnvs) 并回退单引用行 ----
+
+const emptyKeysHarness = createHarness({
+  locale: 'zh',
+  snapshot: multiSnapshot(),
+  credential: { configured: false, writable: true },
+})
+const emptyKeysView = await mountCard(emptyKeysHarness)
+while (keyRowNodes(emptyKeysView.tree).length > 0) {
+  click(keyRowParts(keyRowNodes(emptyKeysView.tree)[0]).removeButton)
+}
+check(keyRowNodes(emptyKeysView.tree).length === 0, 'K4: 删除全部行后不再渲染 key 行')
+check(emptyKeysView.text.includes('列表为空') === true, 'K4: 0 行时显示 keys.empty（保存会回退到单引用）')
+check(saveButtonOf(emptyKeysView.tree)?.props?.disabled === false, 'K4: 空列表是脏草稿 → Save 可点')
+click(saveButtonOf(emptyKeysView.tree))
+await flushMicrotasks()
+check(
+  emptyKeysHarness.state.setCalls.some(([field, value]) => field === 'apiKeyEnvs' && value === undefined),
+  `K4: 删空后保存 = unset('apiKeyEnvs')（实际 ${JSON.stringify(emptyKeysHarness.state.setCalls)}）`,
+)
+check(
+  emptyKeysHarness.state.ops.length === 1
+  && emptyKeysHarness.state.ops[0].kind === 'settings'
+  && emptyKeysHarness.state.ops[0].op === 'unset'
+  && emptyKeysHarness.state.ops[0].field === 'apiKeyEnvs',
+  `K4: 清空只产生一个 settings.unset 写入，不碰凭证域（实际 ${JSON.stringify(emptyKeysHarness.state.ops)}）`,
+)
+check(
+  keyRowNodes(emptyKeysView.tree).length === 1
+  && keyRowNodes(emptyKeysView.tree)[0].props?.['data-ref'] === 'TAVILY_API_KEY',
+  'K4: 清空成功后视图回退到单引用行（老配置兜底），不显示空列表',
+)
+check(
+  emptyKeysView.text.includes('列表为空') === false && saveButtonOf(emptyKeysView.tree)?.props?.disabled === true,
+  'K4: 回退行不是脏草稿 → keys.empty 撤下、Save 禁用',
+)
+
+// ---- 7f) K5：引用名校验 —— 非法 / 重复 / 空名 ----
+
+const invalidRefHarness = createHarness({ locale: 'zh' })
+const invalidRefView = await mountCard(invalidRefHarness)
+const firstKeyRowParts = () => keyRowParts(keyRowNodes(invalidRefView.tree)[0])
+changeText(firstKeyRowParts().refInput, '9-bad ref!')
+check(
+  firstKeyRowParts().refInput?.props?.['aria-invalid'] === true
+  && textOf(firstKeyRowParts().refMessage) === '只能使用字母、数字与下划线,且以字母或下划线开头',
+  'K5: 非法引用名 → 引用名输入框 aria-invalid + keys.ref.invalid 文案',
+)
+check(saveButtonOf(invalidRefView.tree)?.props?.disabled === true, 'K5: 非法引用名禁用整次 Save（不会只写合法的一半）')
+changeText(firstKeyRowParts().refInput, 'TAVILY_API_KEY')
+check(
+  firstKeyRowParts().refInput?.props?.['aria-invalid'] === undefined
+  && textOf(firstKeyRowParts().refMessage) === 'POSIX 标识符;凭证以该名称存储。',
+  'K5: 恢复合法引用名后撤下 aria-invalid 与错误文案（回到 keys.ref.hint）',
+)
+changeText(firstKeyRowParts().refInput, '')
+check(
+  firstKeyRowParts().refInput?.props?.['aria-invalid'] === true
+  && firstKeyRowParts().removeButton?.props?.['aria-label'] === '删除密钥行 1',
+  `K5: 空引用名算非法；删除按钮 aria-label 回落到行号（实际「${firstKeyRowParts().removeButton?.props?.['aria-label']}」）`,
+)
+
+const duplicateHarness = createHarness({ locale: 'zh', snapshot: multiSnapshot() })
+const duplicateView = await mountCard(duplicateHarness)
+changeText(keyPartsOf(duplicateView.tree, 'K2').refInput, 'K1')
+const duplicateRows = keyRowNodes(duplicateView.tree).map(keyRowParts)
+check(
+  duplicateRows.length === 2 && duplicateRows.every(parts => parts.refInput?.props?.['aria-invalid'] === true),
+  'K5: 重复引用名让两行都标 aria-invalid',
+)
+check(
+  duplicateRows.every(parts => textOf(parts.refMessage) === '该引用已被另一行使用'),
+  'K5: 两行都显示 keys.ref.duplicate 文案',
+)
+check(saveButtonOf(duplicateView.tree)?.props?.disabled === true, 'K5: 重复引用名同样禁用 Save')
+changeText(keyRowParts(keyRowNodes(duplicateView.tree)[1]).refInput, 'K2')
+check(
+  keyRowNodes(duplicateView.tree).map(keyRowParts).every(parts => parts.refInput?.props?.['aria-invalid'] === undefined),
+  'K5: 改回唯一引用名后两行都撤下 aria-invalid',
+)
+check(saveButtonOf(duplicateView.tree)?.props?.disabled === true, 'K5: 草稿回到文档状态后 Save 禁用')
+
+// ---- 7g) K6：保存 —— 先写列表、再逐行写值，落盘后清空 ----
+
+const saveHarness = createHarness({ locale: 'zh', credential: { configured: false, writable: true } })
+const saveView = await mountCard(saveHarness)
+changeText(keyRowParts(keyRowNodes(saveView.tree)[0]).valueInput, 'tvly-one')
+check(
+  saveButtonOf(saveView.tree)?.props?.disabled === false,
+  'K6: 只暂存值也让 Save 可点（key 平面算脏草稿）',
+)
+click(keysAddButtonOf(saveView.tree))
+changeText(keyRowParts(keyRowNodes(saveView.tree)[1]).valueInput, 'tvly-two')
+click(saveButtonOf(saveView.tree))
+await flushMicrotasks()
+const listWrites = saveHarness.state.setCalls.filter(([field]) => field === 'apiKeyEnvs')
+check(
+  listWrites.length === 1 && JSON.stringify(listWrites[0][1]) === JSON.stringify(['TAVILY_API_KEY', 'TAVILY_API_KEY_2']),
+  `K6: 先写列表 apiKeyEnvs（实际 ${JSON.stringify(listWrites)}）`,
+)
+check(
+  JSON.stringify(saveHarness.state.credentialWrites)
+    === JSON.stringify([['TAVILY_API_KEY', 'tvly-one'], ['TAVILY_API_KEY_2', 'tvly-two']]),
+  `K6: 再按行写凭证值（实际 ${JSON.stringify(saveHarness.state.credentialWrites)}）`,
+)
+const saveListIndex = saveHarness.state.ops.findIndex(op => op.kind === 'settings' && op.field === 'apiKeyEnvs')
+const saveFirstCredentialIndex = saveHarness.state.ops.findIndex(op => op.kind === 'credential')
+check(
+  saveListIndex >= 0 && saveFirstCredentialIndex > saveListIndex,
+  `K6: 写入顺序是「列表 → 逐行凭证值」（实际 ${JSON.stringify(saveHarness.state.ops)}）`,
+)
+const savedKeyRows = keyRowNodes(saveView.tree)
+check(
+  JSON.stringify(savedKeyRows.map(row => row.props?.['data-ref']))
+    === JSON.stringify(['TAVILY_API_KEY', 'TAVILY_API_KEY_2'])
+  && savedKeyRows.every(row => keyRowParts(row).valueInput?.props?.value === ''),
+  'K6: 保存后行来自文档、所有值输入框已清空',
+)
+check(
+  saveButtonOf(saveView.tree)?.props?.disabled === true && saveView.text.includes('保存未全部生效') === false,
+  'K6: 全部落地 → Save 禁用且不出现 footer.failed',
+)
+
+// 列表没变时只写值：不重复写 apiKeyEnvs。
+const valueOnlyHarness = createHarness({ locale: 'zh', credential: { configured: false, writable: true } })
+const valueOnlyView = await mountCard(valueOnlyHarness)
+changeText(keyRowParts(keyRowNodes(valueOnlyView.tree)[0]).valueInput, 'tvly-only')
+click(saveButtonOf(valueOnlyView.tree))
+await flushMicrotasks()
+check(
+  valueOnlyHarness.state.setCalls.length === 0,
+  `K6: 列表没变时不写 apiKeyEnvs（实际 ${JSON.stringify(valueOnlyHarness.state.setCalls)}）`,
+)
+check(
+  JSON.stringify(valueOnlyHarness.state.credentialWrites) === JSON.stringify([['TAVILY_API_KEY', 'tvly-only']]),
+  'K6: 只写暂存了值的那一行',
+)
+check(
+  keyPartsOf(valueOnlyView.tree, 'TAVILY_API_KEY').valueInput?.props?.value === '',
+  'K6: 值写完后输入框清空',
+)
+
+// 只改列表、没有暂存值时只写 apiKeyEnvs，不碰凭证域。
+const listOnlyHarness = createHarness({ locale: 'zh' })
+const listOnlyView = await mountCard(listOnlyHarness)
+click(keysAddButtonOf(listOnlyView.tree))
+click(saveButtonOf(listOnlyView.tree))
+await flushMicrotasks()
+check(
+  JSON.stringify(listOnlyHarness.state.setCalls) === JSON.stringify([['apiKeyEnvs', ['TAVILY_API_KEY', 'TAVILY_API_KEY_2']]])
+  && listOnlyHarness.state.credentialWrites.length === 0,
+  `K6: 只改列表时只写 apiKeyEnvs、不写凭证（实际 ${JSON.stringify(listOnlyHarness.state.setCalls)} / ${JSON.stringify(listOnlyHarness.state.credentialWrites)}）`,
+)
+
 // ---- 8) F5：根元素不是 li ----
 
 check(pageView?.tree[0]?.type !== 'li', 'F5: 可编辑卡片根元素不是 li')
@@ -784,6 +1198,32 @@ const idsInOneCard = findAll(ariaTree, node => typeof node.props?.id === 'string
 check(new Set(idsInOneCard).size === idsInOneCard.length, `F8: 单张卡片内 id 唯一（${idsInOneCard.length} 个）`)
 check(idsInOneCard.some(id => id.includes(':r')) === true, 'F8: id 由 useId 派生，不再是写死的 dstav-api-key / dstav-<field>')
 
+// key 行：每行两个 label、两个输入各有一个描述节点、删除按钮可区分。
+const a11yKeyRow = keyRowParts(keyRowNodes(ariaTree)[0])
+check(
+  a11yKeyRow.labels.length === 2
+  && a11yKeyRow.labels.some(label => label.props.htmlFor === a11yKeyRow.refInput?.props?.id)
+  && a11yKeyRow.labels.some(label => label.props.htmlFor === a11yKeyRow.valueInput?.props?.id),
+  'F8: key 行两个 label 各自 htmlFor 指向本行的引用名输入与值输入',
+)
+const a11yRefDescribed = describedByIds(ariaTree, a11yKeyRow.refInput)
+const a11yValueDescribed = describedByIds(ariaTree, a11yKeyRow.valueInput)
+check(
+  a11yRefDescribed.length === 1 && a11yRefDescribed[0].nodes.length === 1
+  && a11yValueDescribed.length === 1 && a11yValueDescribed[0].nodes.length === 1,
+  'F8: key 行两个输入各自 aria-describedby 指向唯一的提示节点',
+)
+check(
+  typeof a11yKeyRow.removeButton?.props?.['aria-label'] === 'string'
+  && a11yKeyRow.removeButton.props['aria-label'].includes('TAVILY_API_KEY'),
+  'F8: 删除按钮的 aria-label 指出被删除的引用（多行时可区分）',
+)
+const multiKeyIds = findAll(multiView.tree, node => typeof node.props?.id === 'string').map(node => node.props.id)
+check(
+  multiKeyIds.length > 0 && new Set(multiKeyIds).size === multiKeyIds.length,
+  `F8: 两行 key 同卡片时 id 仍唯一（${multiKeyIds.length} 个）`,
+)
+
 // 同一文档挂两份卡片（例如 Plugin Manager 列表行与详情页、或两个插件条目）时 id 不能撞。
 const secondHarness = createHarness({ locale: 'zh' })
 clientModule.apply(secondHarness.ctx)
@@ -804,45 +1244,37 @@ check(loadingView.text.includes('只读') === true, 'F6: status=ready 且不可�
 // ---- 12) F3：凭证三态 —— "没问到 / 问不到" 不得冒充 "未配置" ----
 
 /** 注册并挂一张 page 卡片（0.2.2 挂载即表单体，无需展开）；`settle` 时先等首次凭证读取落地。 */
-async function mountPage(harness, { settle = true } = {}) {
-  clientModule.apply(harness.ctx)
-  if (settle) await flushMicrotasks()
-  const registration = harness.registration('plugins.item')
-  return react.mount(registration.component, mergeProps(registration, { view: 'page' }))
-}
+const mountPage = (harness, options) => mountCard(harness, 'page', options)
 
 /** 注册并挂一行 summary（凭证读取先落地）。 */
-async function mountSummary(harness) {
-  clientModule.apply(harness.ctx)
-  await flushMicrotasks()
-  const registration = harness.registration('plugins.item')
-  return react.mount(registration.component, mergeProps(registration, { view: 'summary' }))
-}
+const mountSummary = harness => mountCard(harness, 'summary')
 
 // 宿主一直没有回答（describe 永不 settle）：unknown，而不是"未配置"。
 const pendingHarness = createHarness({ locale: 'zh', credential: 'pending' })
 const pendingView = await mountPage(pendingHarness)
-const pendingKey = keyFieldOf(pendingView.tree)
+const pendingRow = keyRowParts(keyRowNodes(pendingView.tree)[0])
 check(
   pendingView.text.includes('状态未知') && pendingView.text.includes('未配置') === false,
-  'F3: 未应答时 key 徽标显示"状态未知"，不出现"未配置"',
+  'F3: 未应答时该行徽标显示"状态未知"，不出现"未配置"',
 )
-check(pendingKey.input?.props.disabled === false, 'F3: 状态未知时 key 输入框仍可用（不阻断一次无法排除的尝试）')
+check(pendingRow.valueInput?.props?.disabled === false, 'F3: 状态未知时该行值输入框仍可用（不阻断一次无法排除的尝试）')
 // 色调取自宿主 Tag 原语：unknown 是 warning（琥珀），不是灰底 neutral。
 check(
-  byClass(pendingView.tree, 'dstav-badge-warning').length === 1
+  classList(pendingRow.badge).includes('dstav-badge-warning')
   && byClass(pendingView.tree, 'dstav-badge-success').length === 0,
   'F3: 未应答徽标走宿主 Tag 的 warning 色调（不再是灰底 neutral）',
 )
 const knownSetPage = await mountPage(createHarness({ locale: 'zh', credential: { configured: true, writable: true } }))
+const knownSetRow = keyRowParts(keyRowNodes(knownSetPage.tree)[0])
 check(
-  byClass(knownSetPage.tree, 'dstav-badge-success').length === 1
+  classList(knownSetRow.badge).includes('dstav-badge-success')
   && byClass(knownSetPage.tree, 'dstav-badge-warning').length === 0,
   'F3: 已配置徽标走 success 色调',
 )
 const knownUnsetPage = await mountPage(createHarness({ locale: 'zh', credential: { configured: false, writable: true } }))
+const knownUnsetRow = keyRowParts(keyRowNodes(knownUnsetPage.tree)[0])
 check(
-  byClass(knownUnsetPage.tree, 'dstav-badge-outline').length === 1,
+  classList(knownUnsetRow.badge).includes('dstav-badge-outline'),
   'F3: 明确未配置徽标走 outline 色调（有描边、无填充）',
 )
 
@@ -866,39 +1298,70 @@ check(
 const pendingEnglish = await mountSummary(createHarness({ locale: 'en', credential: 'pending' }))
 check(pendingEnglish.text.includes('key state unknown'), 'F3: en 语言下未应答的 summary 是英文（key state unknown）')
 const pendingEnglishPage = await mountPage(createHarness({ locale: 'en', credential: 'pending' }))
+const pendingEnglishRow = keyRowParts(keyRowNodes(pendingEnglishPage.tree)[0])
 check(
-  pendingEnglishPage.text.includes('state unknown') && pendingEnglishPage.text.includes('not configured') === false,
+  textOf(pendingEnglishRow.badge) === 'state unknown'
+  && pendingEnglishPage.text.includes('not configured') === false,
   'F3: en 语言下未应答的徽标是英文（state unknown）',
 )
 
-// ---- 13) F7：只读引用说出是哪一层在遮蔽 ----
+// 多行时只要有一行"没问到"，summary 就走 unknown，而不是误报部分计数。
+const mixedUnknownHarness = createHarness({
+  locale: 'zh',
+  snapshot: multiSnapshot(),
+  credentials: {
+    K1: { configured: true, writable: true },
+    K2: { configured: true, writable: true },
+  },
+})
+const mixedUnknownView = await mountPage(mixedUnknownHarness)
+mixedUnknownHarness.state.credentials['K1'] = 'reject'
+mixedUnknownHarness.invalidate('K1')
+await flushMicrotasks()
+const mixedUnknownSummary = mountViewAgain(mixedUnknownHarness, 'summary')
+check(
+  mixedUnknownSummary.text.includes('密钥状态未知')
+  && mixedUnknownSummary.text.includes('个密钥已配置') === false,
+  'F3: 多行里有一行未应答 → summary 报"密钥状态未知"，不误报部分配置',
+)
+const mixedUnknownRows = keyRowNodes(mixedUnknownView.tree).map(keyRowParts)
+check(
+  textOf(mixedUnknownRows[0].badge) === '状态未知' && textOf(mixedUnknownRows[1].badge) === '已配置',
+  'F3: 只有被重读失败的那一行转"状态未知"，另一行保持"已配置"',
+)
+
+// ---- 13) F7：只读引用按行说出是哪一层在遮蔽 ----
+
+/** 一行 key 的值输入框（只读解释挂在这一行上）。 */
+const keyRowOfView = view => keyRowParts(keyRowNodes(view.tree)[0])
 
 const readOnlyHarness = createHarness({ locale: 'zh', credential: { configured: true, writable: false, source: 'env' } })
 const readOnlyView = await mountPage(readOnlyHarness)
-const readOnlyKey = keyFieldOf(readOnlyView.tree)
-check(readOnlyKey.input?.props.disabled === true, 'F7: 只读引用（env）禁用 key 输入框')
+const readOnlyRow = keyRowOfView(readOnlyView)
+check(readOnlyRow.valueInput?.props?.disabled === true, 'F7: 只读引用（env）禁用该行的值输入框')
+check(readOnlyRow.refInput?.props?.disabled === false, 'F7: 设置文档仍可写 → 引用名输入框保持可编辑（只有值被遮蔽）')
 check(
-  readOnlyKey.note !== undefined && textOf(readOnlyKey.note).includes('启动环境'),
-  'F7: 只读时渲染出来源层解释（env → 启动环境）',
+  readOnlyRow.note !== undefined && textOf(readOnlyRow.note).includes('启动环境'),
+  'F7: 只读时在该行渲染出来源层解释（env → 启动环境）',
 )
-const readOnlyDescribed = describedByIds(readOnlyView.tree, readOnlyKey.input)
+const readOnlyDescribed = describedByIds(readOnlyView.tree, readOnlyRow.valueInput)
 check(
   readOnlyDescribed.length === 2
   && readOnlyDescribed.every(entry => entry.nodes.length === 1)
-  && readOnlyDescribed.some(entry => entry.id === readOnlyKey.hint?.props.id)
-  && readOnlyDescribed.some(entry => entry.id === readOnlyKey.note?.props.id),
-  'F7: 只读解释的 id 与 hint id 同时出现在 aria-describedby 里',
+  && readOnlyDescribed.some(entry => entry.id === readOnlyRow.valueHint?.props.id)
+  && readOnlyDescribed.some(entry => entry.id === readOnlyRow.note?.props.id),
+  'F7: 只读解释的 id 与 hint id 同时出现在该行值输入框的 aria-describedby 里',
 )
 
 const weirdSource = await mountPage(createHarness({ locale: 'zh', credential: { configured: true, writable: false, source: 'weird-layer' } }))
-const weirdNote = keyFieldOf(weirdSource.tree).note
+const weirdNote = keyRowOfView(weirdSource).note
 check(
   weirdNote !== undefined && textOf(weirdNote).includes('外层来源(weird-layer)'),
   'F7: 未知 source → 按 id 回落到"外层来源(weird-layer)"',
 )
 
 const noSource = await mountPage(createHarness({ locale: 'zh', credential: { configured: true, writable: false } }))
-const noSourceNote = keyFieldOf(noSource.tree).note
+const noSourceNote = keyRowOfView(noSource).note
 check(
   noSourceNote !== undefined
   && textOf(noSourceNote).includes('另一层')
@@ -907,36 +1370,36 @@ check(
 )
 
 const writableWithSource = await mountPage(createHarness({ locale: 'zh', credential: { configured: true, writable: true, source: 'env' } }))
-const writableKey = keyFieldOf(writableWithSource.tree)
-const writableDescribed = describedByIds(writableWithSource.tree, writableKey.input)
+const writableRow = keyRowOfView(writableWithSource)
+const writableDescribed = describedByIds(writableWithSource.tree, writableRow.valueInput)
 check(
-  writableKey.note === undefined
+  writableRow.note === undefined
   && writableDescribed.length === 1
-  && writableDescribed[0].id === writableKey.hint?.props.id,
+  && writableDescribed[0].id === writableRow.valueHint?.props.id,
   'F7: 可写且带 source → 不渲染只读解释，aria-describedby 只有 hint 一个 id',
 )
 
 // 宿主事件把状态从"问不到"变成"已知只读"时，视图要跟着补上解释并禁用输入框。
 const liveHarness = createHarness({ locale: 'zh', credential: 'reject' })
 const liveView = await mountPage(liveHarness)
-const liveBefore = keyFieldOf(liveView.tree)
+const liveBefore = keyRowOfView(liveView)
 check(
-  liveBefore.note === undefined && liveBefore.input?.props.disabled === false,
-  'F7: 读取失败（unknown）时不渲染只读解释，输入框仍可用',
+  liveBefore.note === undefined && liveBefore.valueInput?.props?.disabled === false,
+  'F7: 读取失败（unknown）时不渲染只读解释，值输入框仍可用',
 )
 liveHarness.state.credential = { configured: true, writable: false, source: 'env' }
 liveHarness.invalidate()
 await flushMicrotasks()
-const liveAfter = keyFieldOf(liveView.tree)
+const liveAfter = keyRowOfView(liveView)
 check(
   liveAfter.note !== undefined
   && textOf(liveAfter.note).includes('启动环境')
-  && liveAfter.input?.props.disabled === true,
-  'F7: 凭证事件把 unknown 变为只读已知后，视图补上解释并禁用输入框',
+  && liveAfter.valueInput?.props?.disabled === true,
+  'F7: 凭证事件把 unknown 变为只读已知后，该行补上解释并禁用值输入框',
 )
 
 const readOnlyEnglish = await mountPage(createHarness({ locale: 'en', credential: { configured: true, writable: false, source: 'env' } }))
-const readOnlyEnglishNote = keyFieldOf(readOnlyEnglish.tree).note
+const readOnlyEnglishNote = keyRowOfView(readOnlyEnglish).note
 check(
   readOnlyEnglishNote !== undefined && textOf(readOnlyEnglishNote).includes('the launch environment'),
   'F7: en 语言下只读解释是英文（走 locale 而非硬编码）',
@@ -948,12 +1411,30 @@ const staleView = await mountPage(staleReadOnly)
 staleReadOnly.state.credential = 'reject'
 staleReadOnly.invalidate()
 await flushMicrotasks()
-const staleKey = keyFieldOf(staleView.tree)
+const staleRow = keyRowOfView(staleView)
 check(
-  staleKey.note === undefined
-  && staleKey.input?.props?.disabled === false
+  staleRow.note === undefined
+  && staleRow.valueInput?.props?.disabled === false
   && staleView.text.includes('状态未知'),
   'F7: 已知只读后读取失败 → 回到"状态未知"、撤下只读解释并解除禁用（旧事实不再锁死界面）',
+)
+
+// 多行时只读只作用于被遮蔽的那一行。
+const perRowReadOnlyHarness = createHarness({
+  locale: 'zh',
+  snapshot: multiSnapshot(),
+  credentials: {
+    K1: { configured: true, writable: false, source: 'env' },
+    K2: { configured: true, writable: true },
+  },
+})
+const perRowReadOnlyView = await mountPage(perRowReadOnlyHarness)
+const perRowReadOnlyK1 = keyPartsOf(perRowReadOnlyView.tree, 'K1')
+const perRowReadOnlyK2 = keyPartsOf(perRowReadOnlyView.tree, 'K2')
+check(
+  perRowReadOnlyK1.valueInput?.props?.disabled === true && perRowReadOnlyK1.note !== undefined
+  && perRowReadOnlyK2.valueInput?.props?.disabled === false && perRowReadOnlyK2.note === undefined,
+  'F7: 多行时只读只作用于被遮蔽的行（K1 禁用+解释，K2 可编辑且无解释）',
 )
 
 // ---- 14) T1：工具对话卡片（keyed tool.call.toolview） ----

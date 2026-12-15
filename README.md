@@ -11,7 +11,7 @@ Wires [Tavily](https://tavily.com) into DeepSeek Harness's `web_search` tool as 
 <div align="center">
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
-[![DSH ≥ 0.2.0-rc.2](https://img.shields.io/badge/DSH-%E2%89%A5%200.2.0--rc.2%20%3C%200.3.0--0-blueviolet)](https://github.com/deepseek-ai/deepseek-harness)
+[![DSH ≥ 0.3.0-rc.2](https://img.shields.io/badge/DSH-%E2%89%A5%200.3.0--rc.2-blueviolet)](https://github.com/deepseek-ai/deepseek-harness)
 [![Node ≥ 24.22.3](https://img.shields.io/badge/Node-%E2%89%A5%2024.22.3-339933)](https://nodejs.org)
 [![Tavily API](https://img.shields.io/badge/Tavily-API-FF6B35)](https://tavily.com)
 
@@ -65,7 +65,8 @@ DeepSeek Harness 自带的 `web_search` 工具默认走 DeepSeek 自己的搜索
 - ✅ **双面架构 (dual-face)**:`host` 半(`src/index.ts`)注册搜索 provider + 安装 settings 命名空间;`client` 半(`src/client/`)在浏览器加载后注入配置卡片。
 - ✅ **自带配置卡片**:配置页在 Plugin Manager(「设置 → 插件」→ Tavily → 详情页),0.2.2 起无折叠头、直接渲染表单体;保存后即时生效,无需重启。
 - ✅ **三个原生工具**:`tavily_extract`(批量提取 URL 正文)、`tavily_map`(站点 URL 清单)、`tavily_crawl`(从根 URL 爬取并提取),各自带专属对话卡片;不需要 MCP 服务器。
-- ✅ **三种 API Key 来源**(优先级递减):
+- ✅ **多 API key 轮询**:配置 `apiKeyEnvs` 后可挂多把 Tavily key,搜索与三个工具共用同一个轮询池(每次调用换下一把,遇 401/429/432/433 自动换 key 重试);卡片里可按行增删 key,值仍存在凭证存储、不落配置文件。
+- ✅ **多种 API Key 来源**(按解析/使用顺序,不是互斥优先级):
   1. `cordis.patch.yml` 字面量
   2. 启动环境变量 `TAVILY_API_KEY`
   3. UI 卡片运行时写入
@@ -262,8 +263,8 @@ pnpm dsh web
 
 | 项目 | 要求 |
 |------|------|
-| DeepSeek Harness | ≥ 0.2.0-rc.2(由 `engines.dsh: ">=0.2.0-rc.2 <0.3.0-0"` 声明并校验;0.2.0-rc.2 ~ 0.2.2-rc.5 均实测) |
-| Node.js | ≥ 20 |
+| DeepSeek Harness | ≥ 0.3.0-rc.2(由 `engines.dsh: "^0.3.0-rc.2"` 声明并校验;0.3.0-rc.2 实测) |
+| Node.js | ≥ 24.22.3 |
 | pnpm | ≥ 9 |
 | Tavily 账号 + API Key | 注册 [tavily.com](https://tavily.com/),免费层 1000 次/月,控制台拿 `tvly-...` 形式的 key |
 
@@ -425,8 +426,9 @@ API key 那一行的徽标是**三态**的,不是"配了/没配"两态:
 
 | 字段 / Field | 类型 / Type | 默认 / Default | 说明 / Notes |
 |--------------|-------------|----------------|--------------|
-| `apiKey` | string | _(空)_ | 直接字面量,标 `.role('secret')`。**不要**写进 git。卡片可写。 |
-| `apiKeyEnv` | string | `TAVILY_API_KEY` | 凭证引用名。卡片通过「API key」输入框编辑(固定 `TAVILY_API_KEY`)。 |
+| `apiKey` | string | _(空)_ | 直接字面量,标 `.role('secret')`。**不要**写进 git。仅 YAML/环境配置可用(卡片不再编辑字面量);它作为轮询池的第一把,不是永久覆盖。 |
+| `apiKeyEnv` | string | `TAVILY_API_KEY` | 单 key 时代的凭证引用名;`apiKeyEnvs` 为空时生效。卡片多 key 面板会把它作为首行展示。 |
+| `apiKeyEnvs` | string[] | `[]` | **多 key 轮询列表**(引用名,非机密值)。非空时优先于 `apiKeyEnv`;每个名字必须是 POSIX 标识符且不重复。卡片可按行增删/改名;值通过凭证存储写入。 |
 | `baseURL` | string | `https://api.tavily.com` | 端点。末尾的 `/search` 由插件自动追加,**不要带尾斜杠**。卡片可写。 |
 | `maxResults` | number | `7` | 单次最多返回的搜索结果数(1–20,上限为 Tavily API 硬限制)。插件层硬封顶。卡片可写。 |
 | `searchDepth` | `'basic'`\|`'advanced'`\|`'fast'`\|`'ultra-fast'` | `'advanced'` | Tavily 搜索深度。`advanced` 计 2 credit,其余计 1 credit。卡片可写(下拉)。 |
@@ -455,6 +457,8 @@ API key 那一行的徽标是**三态**的,不是"配了/没配"两态:
 1. **`cordis.patch.yml` / `cordis.yml` 的 `- id: web-search-tavily config:` 块** —— 冷启动生效
 2. **启动环境变量 `TAVILY_API_KEY`** —— 冷启动生效,只覆盖 `apiKeyEnv`
 3. **UI 卡片编辑** —— 运行时即时生效,无需重启
+
+多 key 时,`apiKeyEnvs` 里的每个引用都按上述顺序解析(凭证存储优先,其次启动环境);卡片写入的是凭证存储,配置里只出现引用名。
 
 ### 进阶示例:在 `cordis.patch.yml` 里覆盖所有字段
 
@@ -496,6 +500,28 @@ API key 那一行的徽标是**三态**的,不是"配了/没配"两态:
 ---
 
 ## 进阶用法 / Advanced Usage
+
+### 多 API key 轮询 / Multiple keys
+
+Tavily 的免费额度按 key 计算,所以把多把 key 配进来可以叠加额度。插件用一个进程内的轮询池调度,搜索与三个原生工具共用:
+
+```yaml
+- id: web-search-tavily
+  config:
+    apiKeyEnvs:
+      - TAVILY_API_KEY
+      - TAVILY_API_KEY_2
+```
+
+值仍然只存在凭证存储或启动环境里(推荐在卡片里按行填写,或写进 `~/.dsh/.credentials.yaml` 的 `refs:`)。调度规则:
+
+- **每次调用换下一把**(round-robin),让多把 key 的消耗大致均匀;
+- 某把 key 返回 **401 / 429 / 432 / 433** 时,同一次调用内自动换下一把重试(401 key 无效、429 限流、432 Plan/Key 额度用尽、433 PayGo 额度用尽;被拒绝的请求不消耗额度);**403 不换**——Tavily 的 403 表示 URL 不受支持,是请求本身的问题,换哪把 key 都一样;400 与 5xx 同理;
+- 全部 key 都失败时,错误信息会说明尝试了几把以及最后一条上游消息;
+- 轮询游标只在进程内,重启从第一把开始;凭证值每次调用重新解析,所以外部轮换 key 无需重启;
+- 卡片里**删除一行**只是把该引用从列表移除,不会删除凭证存储里的值(避免误删);要彻底清除请在凭证文件里删除对应条目。
+
+
 
 ### 自托管 Tavily 兼容代理
 
@@ -965,20 +991,21 @@ pnpm test          # 构建 + 无宿主冒烟测试 + 视图层渲染回归(纯�
 TAVILY_API_KEY=tvly-... node scripts/smoke-test.mjs --live   # 额外打一次真实请求(消耗 1 credit)
 ```
 
-冒烟测试直接 import 构建产物(`lib/index.js` + `lib/card-model.js`),钉住这些不变式(共 **415 条断言**,`--live` 时为 420 条):
+冒烟测试直接 import 构建产物(`lib/index.js` + `lib/card-model.js`),钉住这些不变式(共 **536 条断言**,`--live` 时为 543 条):
 
 - **宿主半**:schema 默认值与约束、section→provider 投影、请求体规则(结果数封顶 / `timeRange`
   优先于 `days` / 空域名列表不发)、响应归一化(无 URL 的结果丢弃 / snippet 按 `snippetMaxChars`
   截断 / `answer` 加标签)、`validateSection` 的写入期拒绝;以及三个原生工具的 body 构造、响应
   映射与截断、参数校验(`ToolArgsError`)、`render` 只产出一个 text block、`presentationMeta`
-  可 JSON 序列化、schema 经 `projectToolSchema` 的模型可见投影。
+  可 JSON 序列化、schema 经 `projectToolSchema` 的模型可见投影;以及多 key:配置校验、轮询顺序/去重、
+  `withKeyRotation` 的四类分支、provider 在 401/403/429 时换 key、全失败错误文案、搜索与工具共享轮询池。
 - **卡片模型**:字段表与宿主 schema/词汇表一致、草稿校验与强转、以及用 stub 服务驱动的写入器 ——
   含「凭证域必须用位置参数调用 `remote.credentials`」「非法草稿整批拒绝(设置与凭证都不写)」
   「宿主接受但未落盘要判失败」「保存期间的新编辑不被吞掉」「并发保存只跑一次」「dispose 释放
   scope 与 remote 订阅」这些回归用例,以及凭证三态 —— 「未应答/问不到 → `unknown`,不冒充
   '未配置'」「reject 与 `ok: false` 都保留上次已知值」「应答省略 `source` 要清掉旧层」
   「同值应答不重复 publish」「写入被拒不改动读取状态」。
-- **卡片视图**（`scripts/client-render-test.mjs`,**190 条断言**）:用 stub React + stub cordis 服务在 Node 里渲染
+- **卡片视图**（`scripts/client-render-test.mjs`,**253 条断言**）:用 stub React + stub cordis 服务在 Node 里渲染
   `lib/client.js` —— 配置面含「单槽注册:只注册 `plugins.item`,`settings.plugins.tab` 零注册」
   「label thunk 经 locale 解析」「owner 的 `form` prop 不能顶掉注入的控制器(`card`)」「`view: 'page'`
   直接渲染表单体(无 `.dstav-header`/`aria-expanded`/chevron)」「21 个字段的 label↔控件配对」
@@ -987,7 +1014,10 @@ TAVILY_API_KEY=tvly-... node scripts/smoke-test.mjs --live   # 额外打一次�
   注册的 key 就是三个 wire 名」「preparing / start / result 三阶段文案与 `aria-expanded`」「点击展开
   渲染 `.dstav-tool-body`」「`meta` 计数(extract 成功/失败、map 链接数、crawl 页数+truncated)」
   「`isError` + code → 失败徽标」「无 `useDisclosure` 时回退本地 state」「en 无中文泄漏」,
-  以及 `summarize`/`detailsText` 的阶段回退、meta 缺失/错类型、6000 字符截断等纯函数探针。
+  以及 `summarize`/`detailsText` 的阶段回退、meta 缺失/错类型、6000 字符截断等纯函数探针;
+  **多 key 面板**含「老配置渲染为 1 行」「`apiKeyEnvs` 顺序 → 行顺序」「Add 自动命名 `_2`/`_3`」
+  「改名保值、删除不删凭证」「非法/重复引用名整批拒绝」「保存先写 `apiKeyEnvs` 再逐行写凭证」
+  「删空走 `unset` 并回退单行」「130 行按 64/64/2 批读」「多行只读只遮蔽对应行」等回归。
 
 纯逻辑都以具名导出留出了边界:加断言既不需要起 DSH,也不需要浏览器;视图层断言只需要构建产物。
 
@@ -1091,7 +1121,8 @@ pnpm add --save github:<your-org>/dsh-tavily-search-plugin
 - **`maxResults` 是插件层硬封顶**:即便 `web_search` 工具本身请求了更多结果,Tavily 也不会收到超过 `options.maxResults` 的 `max_results`。这是为了让免费额度可控;如果你想突破这个上限,直接修改 `src/index.ts` 的 `Math.min(...)` 行。
 - **`includeAnswer` 不通过 UI 卡片暴露**:它仍是 host 半的合法 schema 字段(写进请求体的 `include_answer`),只是 UI 不渲染。要开启自然语言总结,在 `cordis.patch.yml` 里写 `includeAnswer: true`。
 - **`include_images` / `include_raw_content` 写死 `false`**:如需图片或原始 HTML,自行放开 `search()` 里的对应字段(同时考虑上下文窗口)。
-- **没有重试逻辑**:HTTP 5xx 直接抛 `WEB_PROVIDER_ERROR`。DSH 上层会决定是否重试。
+- **没有按 key 的健康记忆**:401/429/432/433 只触发本次调用内的换 key,不会给坏 key 打冷却标记;一次调用里每把 key 最多尝试一次。
+- **没有重试逻辑(网络/5xx)**:HTTP 5xx 直接抛 `WEB_PROVIDER_ERROR`。DSH 上层会决定是否重试;不会用另一把 key 掩盖服务端故障。
 - **`cordis.yml` 是冷启动配置** —— HMR 不适用,改完必须重启。
 - **`cordis.patch.yml` 字段是整体替换**,不要尝试在已有 `web:` 节点下追加。
 

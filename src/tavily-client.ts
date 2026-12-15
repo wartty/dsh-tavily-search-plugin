@@ -14,6 +14,8 @@
 
 import { HarnessError } from '@deepseek-ai/dsh-error'
 import packageJson from '../package.json' with { type: 'json' }
+import { RetryWithNextKey, isRetryableKeyStatus, withKeyRotation } from './key-pool.ts'
+import type { TavilyKeyPool } from './key-pool.ts'
 import type { TavilyExtractDepth, TavilyExtractFormat } from './shared.ts'
 
 /** Attribution header sent on every request (version derived from the manifest). */
@@ -49,10 +51,10 @@ export class TavilyToolError extends HarnessError {
 export interface TavilyToolSettings {
   /** Endpoint base; the endpoint path is appended. */
   baseURL: string
-  /** Literal key from the config, when one was set. */
-  apiKey?: string
-  /** Credential reference resolved when no literal is set. */
+  /** Credential reference reported in diagnostics when nothing resolves. */
   apiKeyEnv: string
+  /** Every reference the pool resolves for this activation, in configuration order. */
+  apiKeyEnvs: readonly string[]
   /** The operator switch for this plugin's native tools. */
   toolsEnabled: boolean
   /** Default `/extract` and `/crawl` extraction depth. */
@@ -90,12 +92,12 @@ export interface TavilyToolRuntime {
   post(path: string, body: unknown, settings: TavilyToolSettings, signal?: AbortSignal): Promise<unknown>
 }
 
-/** How the runtime reaches the credential seam and this plugin's config. */
+/** How the runtime reaches this plugin's config and its shared key pool. */
 export interface TavilyToolRuntimeDeps {
   /** Read the config for the call about to run. */
   settings(): TavilyToolSettings
-  /** Resolve the bearer key (credential seam, then launch environment). */
-  apiKey(): Promise<string | undefined>
+  /** The same round-robin pool the search provider uses. */
+  keyPool: TavilyKeyPool
 }
 
 /** True for the value a `fetch` abort throws in Node and in browsers. */
@@ -114,8 +116,17 @@ async function readErrorDetail(response: Response): Promise<string> {
   const fallback = `Tavily API error (HTTP ${response.status})`
   try {
     const parsed = await response.json() as { detail?: unknown; error?: unknown; message?: unknown }
+    // Tavily documents two body shapes: `{"detail": "..."}` on older endpoints and
+    // `{"detail": {"error": "..."}}` on the current ones. Reading only the flat
+    // form dropped the actual reason (a 403 became "HTTP 403"), so both are read.
     const detail = parsed.detail ?? parsed.error ?? parsed.message
-    return typeof detail === 'string' && detail.length > 0 ? detail : fallback
+    const nested = typeof detail === 'object' && detail !== null
+      ? (detail as { error?: unknown }).error
+      : undefined
+    for (const candidate of [detail, nested]) {
+      if (typeof candidate === 'string' && candidate.length > 0) return candidate
+    }
+    return fallback
   } catch {
     return fallback
   }
@@ -130,80 +141,94 @@ export function createToolRuntime(deps: TavilyToolRuntimeDeps): TavilyToolRuntim
   return {
     settings: deps.settings,
     async post(path, body, settings, signal) {
-      const apiKey = settings.apiKey !== undefined && settings.apiKey.length > 0
-        ? settings.apiKey
-        : await deps.apiKey()
-      if (apiKey === undefined || apiKey.length === 0) {
-        throw new TavilyToolError(
-          `Tavily API key is not configured (reference ${settings.apiKeyEnv}); set it in the plugin settings or the credentials file.`,
+      // One deadline for the WHOLE rotation, not one per key: failing over is
+      // meant to salvage a call, not to multiply the configured wait by the
+      // number of configured keys.
+      const deadline = Date.now() + Math.max(1, settings.timeoutSeconds) * 1000
+      return withKeyRotation({
+        pool: deps.keyPool,
+        onEmpty: () => new TavilyToolError(
+          `Tavily API key is not configured (references ${settings.apiKeyEnvs.join(', ') || settings.apiKeyEnv}); set one in the plugin settings or the credentials file.`,
           'TAVILY_KEY_MISSING',
-        )
-      }
-
-      // Bound the call locally as well as asking Tavily to bound its own work: a
-      // connection that never answers must not hold a model step open. A caller
-      // cancellation and the local budget both abort this controller, and the
-      // `timedOut` flag is what tells the two apart afterwards.
-      const controller = new AbortController()
-      let timedOut = false
-      const budgetMs = Math.max(1, settings.timeoutSeconds) * 1000
-      const timer = setTimeout(() => {
-        timedOut = true
-        controller.abort()
-      }, budgetMs)
-      const forwardAbort = (): void => controller.abort()
-      if (signal !== undefined) {
-        if (signal.aborted) controller.abort()
-        else signal.addEventListener('abort', forwardAbort, { once: true })
-      }
-
-      try {
-        const response = await fetch(`${settings.baseURL}${path}`, {
-          method: 'POST',
-          // The bearer token must never be replayed to a redirect target.
-          redirect: 'error',
-          headers: {
-            'authorization': `Bearer ${apiKey}`,
-            'content-type': 'application/json',
-            'accept': 'application/json',
-            'user-agent': USER_AGENT,
-          },
-          body: JSON.stringify(body),
-          signal: controller.signal,
-        })
-        if (!response.ok) {
-          throw new TavilyToolError(await readErrorDetail(response), 'TAVILY_HTTP_ERROR')
-        }
-        try {
-          return await response.json() as unknown
-        } catch (error) {
-          if (isAbortError(error)) throw error
-          throw new TavilyToolError(
-            'Tavily returned a response body that is not JSON.',
-            'TAVILY_INVALID_RESPONSE',
-            { cause: error },
-          )
-        }
-      } catch (error) {
-        if (timedOut) {
-          throw new TavilyToolError(
-            `Tavily did not answer within ${settings.timeoutSeconds}s.`,
-            'TAVILY_TIMEOUT',
-          )
-        }
-        // A caller cancellation stays an AbortError: the registry records it as
-        // ABORTED, and wrapping it would disguise a cancellation as a failure.
-        if (isAbortError(error) || signal?.aborted === true) throw error
-        if (error instanceof TavilyToolError) throw error
-        throw new TavilyToolError(
-          `Tavily request to ${path} failed: ${String(error)}`,
-          'TAVILY_REQUEST_FAILED',
-          { cause: error },
-        )
-      } finally {
-        clearTimeout(timer)
-        if (signal !== undefined) signal.removeEventListener('abort', forwardAbort)
-      }
+        ),
+        onExhausted: (last, tried) => new TavilyToolError(
+          last === undefined
+            ? 'No Tavily key could be used for this call.'
+            : `All ${tried} configured Tavily keys failed; last error: ${last.detail}`,
+          'TAVILY_HTTP_ERROR',
+          last === undefined ? undefined : { cause: last },
+        ),
+        attempt: async (key) => {
+          const remainingMs = deadline - Date.now()
+          if (remainingMs <= 0) {
+            throw new TavilyToolError(
+              `Tavily did not answer within ${settings.timeoutSeconds}s.`,
+              'TAVILY_TIMEOUT',
+            )
+          }
+          const controller = new AbortController()
+          let timedOut = false
+          const timer = setTimeout(() => {
+            timedOut = true
+            controller.abort()
+          }, remainingMs)
+          const forwardAbort = (): void => controller.abort()
+          if (signal !== undefined) {
+            if (signal.aborted) controller.abort()
+            else signal.addEventListener('abort', forwardAbort, { once: true })
+          }
+          try {
+            const response = await fetch(`${settings.baseURL}${path}`, {
+              method: 'POST',
+              // The bearer token must never be replayed to a redirect target.
+              redirect: 'error',
+              headers: {
+                'authorization': `Bearer ${key}`,
+                'content-type': 'application/json',
+                'accept': 'application/json',
+                'user-agent': USER_AGENT,
+              },
+              body: JSON.stringify(body),
+              signal: controller.signal,
+            })
+            if (!response.ok) {
+              const detail = await readErrorDetail(response)
+              // A rejected key is what the pool exists for; rotate instead of failing.
+              if (isRetryableKeyStatus(response.status)) throw new RetryWithNextKey(response.status, detail)
+              throw new TavilyToolError(detail, 'TAVILY_HTTP_ERROR')
+            }
+            try {
+              return await response.json() as unknown
+            } catch (error) {
+              if (isAbortError(error)) throw error
+              throw new TavilyToolError(
+                'Tavily returned a response body that is not JSON.',
+                'TAVILY_INVALID_RESPONSE',
+                { cause: error },
+              )
+            }
+          } catch (error) {
+            if (timedOut) {
+              throw new TavilyToolError(
+                `Tavily did not answer within ${settings.timeoutSeconds}s.`,
+                'TAVILY_TIMEOUT',
+              )
+            }
+            // A caller cancellation stays an AbortError: the registry records it
+            // as ABORTED, and wrapping it would disguise a cancellation.
+            if (isAbortError(error) || signal?.aborted === true) throw error
+            if (error instanceof TavilyToolError || error instanceof RetryWithNextKey) throw error
+            throw new TavilyToolError(
+              `Tavily request to ${path} failed: ${String(error)}`,
+              'TAVILY_REQUEST_FAILED',
+              { cause: error },
+            )
+          } finally {
+            clearTimeout(timer)
+            if (signal !== undefined) signal.removeEventListener('abort', forwardAbort)
+          }
+        },
+      })
     },
   }
 }

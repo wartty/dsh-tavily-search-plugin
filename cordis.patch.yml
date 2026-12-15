@@ -18,6 +18,7 @@
 # Optional configuration keys for `id: web-search-tavily`:
 #   apiKey:          literal Tavily API key (avoid committing)
 #   apiKeyEnv:       credential reference name (default TAVILY_API_KEY)
+#   apiKeyEnvs:     [TAVILY_API_KEY, TAVILY_API_KEY_2] (round-robin pool; wins over apiKeyEnv when non-empty)
 #   baseURL:         endpoint base (default https://api.tavily.com)
 #   searchDepth:     "basic" | "advanced" | "fast" | "ultra-fast" (default advanced)
 #   maxResults:      integer 1-20 (default 7)
