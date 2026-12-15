@@ -9,34 +9,82 @@
  *   4. `toSearchResult` 的响应归一化（无 URL 的结果丢弃、snippet 截断、
  *      answer 加标签、truncated 由 seam 拥有）；
  *   5. `validateSection` 的写入期拒绝规则；
- *   6. MCP 让位模式的行为（available 恒真、search 不联网只返回引导文案）。
+ *   6. `toToolSettings` 的投影（配置 → 工具调用快照，与 schema 默认值一致）；
+ *   7. 三个原生工具的定义：先以纯运行时替身声明并 `projectToolSchema` 投影，钉住
+ *      名字/描述/参数 required/输出 schema 封闭；再 `apply` 到假 ctx 钉住注册接线；
+ *   8. 工具参数校验（`assertExtractArgs`/`assertMapArgs`/`assertCrawlArgs` 抛
+ *      `ToolArgsError`）；
+ *   9. 工具请求体（参数覆盖设置；`limit` 是配置上限而不是下限，深度/超时被夹在
+ *      Tavily 区间内）；
+ *  10. 工具 execute 接线：假 transport 校验路径/body/settings/signal/错误透传，
+ *      再用假 `fetch` 校验 `createToolRuntime` 的 Bearer/HTTP 错误词汇/取消传播；
+ *  11. 工具响应映射（extract 成功/失败分离与截断、map/crawl 过滤与 truncated）；
+ *  12. 工具渲染（单个 text block、数与 URL、失败列表、无 UI 标记）与
+ *      presentationMeta（形状固定且可 JSON 序列化）；
+ *  13. 工具错误词汇（`TavilyToolError` 是 `HarnessError`，code 稳定）与已删除的
+ *      MCP 交接导出。
  *
  * 卡片模型（lib/card-model.js，无 React）：
- *   7. 字段表与宿主 schema/词汇表是单一事实源（选项数组是同一引用），字段只存
+ *  14. 字段表与宿主 schema/词汇表是单一事实源（选项数组是同一份值），字段只存
  *      文案 key，且每个 key 在 en/zh 两张字典里都非空（字典 key 集合逐一对应）；
- *   8. 草稿校验与强转规则；
- *   9. `CardForm` 的写入器 —— 用 stub 服务驱动，回归"凭证域挂错服务"那类事故；
- *  10. 凭证三态（`unknown`）与来源层（`source`）—— "没问到/问不到"不得冒充"未配置"，
+ *  15. 草稿校验与强转规则；
+ *  16. `CardForm` 的写入器 —— 用 stub 服务驱动，回归"凭证域挂错服务"那类事故；
+ *  17. 凭证三态（`unknown`）与来源层（`source`）—— "没问到/问不到"不得冒充"未配置"，
  *      只读引用要能说出是哪一层在遮蔽。
  *
- * 运行前提：先 `pnpm run build`。加 `--live` 且环境里有 TAVILY_API_KEY 时，
- * 额外打一次真实请求验证端到端（会消耗 1 个 Tavily credit），默认不跑。
+ * 运行前提：先 `node_modules/.bin/tsdown`（或 pnpm run build）。加 `--live` 且环境
+ * 变量 TAVILY_API_KEY（或 `~/.dsh/.credentials.yaml` 里的同名条目）可用时，额外打
+ * 真实请求验证端到端（search + extract + map，会消耗 Tavily credits），默认不跑。
  */
 
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
+import { HarnessError } from '@deepseek-ai/dsh-error'
+import { ToolArgsError, projectToolSchema } from '@deepseek-ai/dsh-tools'
+
 import {
+  apply,
+  assertCrawlArgs,
+  assertExtractArgs,
+  assertMapArgs,
+  assertToolsEnabled,
+  buildCrawlBody,
+  buildExtractBody,
+  buildMapBody,
   buildSearchBody,
+  capContent,
   Config,
-  mcpHandoffText,
-  TAVILY_MCP_TOOLS,
+  createToolRuntime,
+  crawlPresentationMeta,
+  defineCrawlTool,
+  defineExtractTool,
+  defineMapTool,
+  extractPresentationMeta,
+  inject,
+  mapPresentationMeta,
+  readConfig,
+  renderCrawl,
+  renderExtract,
+  renderMap,
+  TAVILY_EXTRACT_DEPTHS,
+  TAVILY_EXTRACT_FORMATS,
   TAVILY_SEARCH_DEPTHS,
   TAVILY_SETTINGS_NAMESPACE,
   TAVILY_TIME_RANGES,
+  TAVILY_TOOL_NAMES,
   TAVILY_TOPICS,
   TavilySearchProvider,
+  TavilyToolError,
+  toCrawlValue,
+  toExtractValue,
+  toMapValue,
   toProviderError,
   toProviderOptions,
   toSearchResult,
-  readConfig,
+  toToolSettings,
+  USER_AGENT,
   validateSection,
 } from '../lib/index.js'
 import {
@@ -58,9 +106,21 @@ const check = (ok, label) => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}`);
 const throws = (fn, label) => {
   try { fn(); check(false, `${label}（预期抛错但通过了）`) } catch { check(true, label) }
 }
+/** `fn` must reject/throw something `predicate` accepts; a silent pass is a FAIL. */
+const rejectsWith = async (fn, predicate, label) => {
+  try { await fn(); check(false, `${label}（预期抛错但通过了）`) } catch (error) { check(predicate(error), label) }
+}
+const throwsWith = (fn, predicate, label) => {
+  try { fn(); check(false, `${label}（预期抛错但通过了）`) } catch (error) { check(predicate(error), label) }
+}
+/** Value comparison; object key order is ignored, array order is kept. */
+const sameJson = (left, right) => JSON.stringify(left) === JSON.stringify(right)
+const sameFields = (left, right) => sameJson(Object.entries(left).sort(), Object.entries(right).sort())
+const isToolArgsError = error => error instanceof ToolArgsError
+const isInvalidTavilyResponse = error => error instanceof TavilyToolError && error.code === 'TAVILY_INVALID_RESPONSE'
 
 // ---- 1) schema：默认值与约束 ----
-// 0.2.0 的配置字段是 Volatile 引用（DSH 只把 volatile 字段投影成表单），默认值要经 readConfig 解包。
+// 配置字段是 Volatile 引用（DSH 只把 volatile 字段投影成表单），默认值要经 readConfig 解包。
 const resolved = Config({})
 const defaults = readConfig(resolved)
 check(
@@ -74,10 +134,19 @@ check(defaults.topic === 'general', 'schema 提供 topic 默认值')
 check(defaults.days === 0, 'schema 提供 days 默认值')
 check(defaults.includeAnswer === false, 'schema 提供 includeAnswer 默认值')
 check(defaults.snippetMaxChars === 600, 'schema 提供 snippetMaxChars 默认值')
-check(defaults.useMcp === false, 'schema 提供 useMcp 默认值')
 check(defaults.apiKeyEnv === 'TAVILY_API_KEY', 'apiKeyEnv 默认指向 TAVILY_API_KEY')
 check(Array.isArray(defaults.includeDomains) && defaults.includeDomains.length === 0, 'domain 列表默认空数组')
 check(defaults.timeRange === undefined && defaults.startDate === undefined, '无默认的时间窗字段保持未设置')
+check(defaults.toolsEnabled === true, 'schema 提供 toolsEnabled 默认值(开启)')
+check(defaults.extractDepth === 'basic', 'schema 提供 extractDepth 默认值')
+check(defaults.extractFormat === 'markdown', 'schema 提供 extractFormat 默认值')
+check(defaults.timeoutSeconds === 120, 'schema 提供 timeoutSeconds 默认值')
+check(defaults.contentMaxChars === 20000, 'schema 提供 contentMaxChars 默认值')
+check(defaults.crawlLimit === 20, 'schema 提供 crawlLimit 默认值')
+check(defaults.crawlMaxDepth === 2, 'schema 提供 crawlMaxDepth 默认值')
+check(defaults.crawlMaxBreadth === 20, 'schema 提供 crawlMaxBreadth 默认值')
+check(defaults.mapLimit === 50, 'schema 提供 mapLimit 默认值')
+check(!Object.hasOwn(defaults, 'useMcp') && !Object.hasOwn(resolved, 'useMcp'), 'useMcp 配置字段已删除')
 throws(() => Config({ searchDepth: 'nope' }), '非法 searchDepth 被拒绝')
 throws(() => Config({ topic: 'sport' }), '非法 topic 被拒绝')
 throws(() => Config({ maxResults: 99 }), 'maxResults 超上限被拒绝')
@@ -85,6 +154,18 @@ throws(() => Config({ maxResults: 0 }), 'maxResults 低于下限被拒绝')
 throws(() => Config({ snippetMaxChars: 4 }), 'snippetMaxChars 过小被拒绝')
 throws(() => Config({ startDate: '2026/01/01' }), '非 YYYY-MM-DD 日期被拒绝')
 throws(() => Config({ chunksPerSource: 4 }), 'chunksPerSource 超范围被拒绝')
+throws(() => Config({ toolsEnabled: 'yes' }), 'toolsEnabled 只接受 boolean')
+throws(() => Config({ extractDepth: 'deep' }), '非法 extractDepth 被拒绝')
+throws(() => Config({ extractFormat: 'html' }), '非法 extractFormat 被拒绝')
+throws(() => Config({ timeoutSeconds: 4 }), 'timeoutSeconds 低于下限被拒绝')
+throws(() => Config({ timeoutSeconds: 301 }), 'timeoutSeconds 超上限被拒绝')
+throws(() => Config({ contentMaxChars: 999 }), 'contentMaxChars 低于下限被拒绝')
+throws(() => Config({ crawlLimit: 0 }), 'crawlLimit 低于下限被拒绝')
+throws(() => Config({ crawlLimit: 101 }), 'crawlLimit 超上限被拒绝')
+throws(() => Config({ crawlMaxDepth: 6 }), 'crawlMaxDepth 超上限被拒绝')
+throws(() => Config({ crawlMaxBreadth: 501 }), 'crawlMaxBreadth 超上限被拒绝')
+throws(() => Config({ mapLimit: 0 }), 'mapLimit 低于下限被拒绝')
+throws(() => Config({ mapLimit: 501 }), 'mapLimit 超上限被拒绝')
 
 // ---- 2) 投影 ----
 const project = (patch) => toProviderOptions(readConfig(Config(patch)))
@@ -96,6 +177,13 @@ check(project({ apiKey: '' }).apiKey === undefined, '空字符串字面 key 视�
 check(project({ apiKey: 'tvly-x' }).apiKey === 'tvly-x', '字面 key 被投影')
 check(project({ timeRange: 'week' }).timeRange === 'week', 'timeRange 被投影')
 check(project({ snippetMaxChars: 120 }).snippetMaxChars === 120, 'snippetMaxChars 被投影')
+check(!Object.hasOwn(base, 'useMcp'), 'toProviderOptions 不再含 useMcp')
+check(
+  ['toolsEnabled', 'extractDepth', 'extractFormat', 'timeoutSeconds', 'contentMaxChars',
+    'crawlLimit', 'crawlMaxDepth', 'crawlMaxBreadth', 'mapLimit']
+    .every(field => !Object.hasOwn(base, field)),
+  'provider 选项不夹带原生工具字段',
+)
 
 // ---- 3) 请求体 ----
 const body = (request, patch) => buildSearchBody(request, project(patch))
@@ -142,45 +230,674 @@ validateSection({ baseURL: 'http://127.0.0.1:8080', startDate: '2026-01-01', end
 check(true, '合法 section 通过校验')
 check(TAVILY_SETTINGS_NAMESPACE === 'web-search-tavily', '命名空间保持 web-search-tavily')
 
-// ---- 6) MCP 让位模式（不联网） ----
-const mcpOptions = { ...project({ useMcp: true }), resolveApiKey: async () => 'unused' }
-const mcpProvider = new TavilySearchProvider(() => mcpOptions)
-check(mcpProvider.id === 'tavily', 'provider id 为 tavily')
-check(mcpProvider.available(), 'useMcp 模式下即使 baseURL 非法也保持可用')
-const handoff = await mcpProvider.search({ query: 'q' })
-check(handoff.sources.length === 0 && handoff.truncated === false, 'useMcp 模式不返回任何来源')
-check(handoff.content === mcpHandoffText(), 'useMcp 模式返回统一引导文案')
-for (const tool of Object.values(TAVILY_MCP_TOOLS)) {
-  check(mcpHandoffText().includes(tool), `引导文案包含 ${tool}`)
+// ---- 6) 工具设置投影 ----
+// 工具调用读的是配置的一个快照：只投影工具需要的字段，缺省值在投影里补齐。
+const TOOL_SETTINGS_DEFAULTS = {
+  baseURL: 'https://api.tavily.com',
+  apiKeyEnv: 'TAVILY_API_KEY',
+  toolsEnabled: true,
+  extractDepth: 'basic',
+  extractFormat: 'markdown',
+  timeoutSeconds: 120,
+  contentMaxChars: 20000,
+  crawlLimit: 20,
+  crawlMaxDepth: 2,
+  crawlMaxBreadth: 20,
+  mapLimit: 50,
+}
+const defaultToolSettings = toToolSettings(defaults)
+check(sameFields(defaultToolSettings, TOOL_SETTINGS_DEFAULTS), 'toToolSettings 默认值与 schema 默认值逐字段一致')
+check(sameFields(toToolSettings({}), TOOL_SETTINGS_DEFAULTS), 'toToolSettings 对空 section 也补齐全部默认值')
+const configuredToolSettings = toToolSettings(readConfig(Config({
+  apiKeyEnv: 'MY_TAVILY_KEY',
+  toolsEnabled: false,
+  extractDepth: 'advanced',
+  extractFormat: 'text',
+  timeoutSeconds: 30,
+  contentMaxChars: 5000,
+  crawlLimit: 5,
+  crawlMaxDepth: 3,
+  crawlMaxBreadth: 50,
+  mapLimit: 10,
+})))
+check(
+  sameFields(configuredToolSettings, {
+    baseURL: 'https://api.tavily.com',
+    apiKeyEnv: 'MY_TAVILY_KEY',
+    toolsEnabled: false,
+    extractDepth: 'advanced',
+    extractFormat: 'text',
+    timeoutSeconds: 30,
+    contentMaxChars: 5000,
+    crawlLimit: 5,
+    crawlMaxDepth: 3,
+    crawlMaxBreadth: 50,
+    mapLimit: 10,
+  }),
+  'toToolSettings 跟随配置覆盖',
+)
+check(!Object.hasOwn(toToolSettings({ apiKey: '' }), 'apiKey'), '空字符串字面 key 不进入工具设置')
+check(toToolSettings({ apiKey: 'tvly-x' }).apiKey === 'tvly-x', '字面 key 进入工具设置')
+check(
+  ['maxResults', 'searchDepth', 'topic', 'includeAnswer', 'days', 'timeRange', 'startDate', 'endDate',
+    'includeDomains', 'excludeDomains', 'chunksPerSource', 'snippetMaxChars']
+    .every(field => !Object.hasOwn(defaultToolSettings, field)),
+  '工具设置不夹带搜索侧字段',
+)
+
+// ---- 7) 原生工具定义：schema 投影 + 注册接线 ----
+// 7a) 定义本身用纯运行时替身声明：settings 只读、post 不联网。
+/** A runtime double: no credential seam, no network; `post` replies with canned data. */
+const fakeToolRuntime = (settings = defaultToolSettings, post = async () => ({})) => ({
+  settings: () => settings,
+  post,
+})
+const pureExtractTool = defineExtractTool(fakeToolRuntime())
+const pureMapTool = defineMapTool(fakeToolRuntime())
+const pureCrawlTool = defineCrawlTool(fakeToolRuntime())
+const toolFor = { extract: pureExtractTool, map: pureMapTool, crawl: pureCrawlTool }
+const schemaOf = definition => projectToolSchema(definition, true)
+const hasRequired = (schema, keys) => Array.isArray(schema.required) && keys.every(key => schema.required.includes(key))
+
+check(
+  Object.keys(TAVILY_TOOL_NAMES).length === 3
+  && sameJson(TAVILY_TOOL_NAMES, { extract: 'tavily_extract', map: 'tavily_map', crawl: 'tavily_crawl' }),
+  'TAVILY_TOOL_NAMES 只含三个原生工具且名字固定',
+)
+check(inject.includes('web') && inject.includes('tools'), 'inject 声明 web 与 tools 两个服务')
+check(
+  Object.entries(toolFor).every(([key, definition]) => {
+    const schema = schemaOf(definition)
+    return schema.name === TAVILY_TOOL_NAMES[key] && typeof schema.description === 'string' && schema.description.length > 0
+  }),
+  '三个工具投影后的 name 与 TAVILY_TOOL_NAMES 一致且描述非空',
+)
+const extractSchema = schemaOf(pureExtractTool)
+check(
+  Object.keys(extractSchema).every(key => ['name', 'description', 'parameters', 'deferLoading'].includes(key)),
+  'projectToolSchema 只投影模型可见字段(不带 execute/host/timeoutMs)',
+)
+check(extractSchema.parameters !== pureExtractTool.parameters && sameJson(extractSchema.parameters, pureExtractTool.parameters), '投影返回参数快照而不是注册对象本体')
+check(sameJson(JSON.parse(JSON.stringify(extractSchema)), extractSchema), '投影结果本身可 JSON 序列化')
+check(extractSchema.parameters.type === 'object', 'extract 参数根是 object schema')
+check(hasRequired(extractSchema.parameters, ['urls']) && extractSchema.parameters.required.length === 1, 'extract 只要求 urls')
+check(extractSchema.parameters.properties?.urls?.type === 'array' && extractSchema.parameters.properties?.urls?.items?.type === 'string', 'extract 的 urls 是字符串数组')
+check(sameJson(extractSchema.parameters.properties?.depth?.enum, [...TAVILY_EXTRACT_DEPTHS]), 'extract 的 depth 枚举与宿主词汇表一致')
+check(sameJson(extractSchema.parameters.properties?.format?.enum, [...TAVILY_EXTRACT_FORMATS]), 'extract 的 format 枚举与宿主词汇表一致')
+const mapSchema = schemaOf(pureMapTool)
+check(hasRequired(mapSchema.parameters, ['url']) && mapSchema.parameters.properties?.url?.type === 'string', 'map 要求单个 url')
+check(mapSchema.parameters.properties?.maxDepth?.type === 'integer' && mapSchema.parameters.properties?.limit?.type === 'integer', 'map 的边界参数是 integer')
+const crawlSchema = schemaOf(pureCrawlTool)
+check(hasRequired(crawlSchema.parameters, ['url']) && crawlSchema.parameters.properties?.url?.type === 'string', 'crawl 要求单个 url')
+check(crawlSchema.parameters.properties?.maxDepth?.type === 'integer' && crawlSchema.parameters.properties?.limit?.type === 'integer', 'crawl 的边界参数是 integer')
+check(pureExtractTool.output.schema.additionalProperties === false, 'extract 输出 schema 封闭(additionalProperties:false)')
+check(hasRequired(pureExtractTool.output.schema, ['results', 'failed', 'truncated']), 'extract 输出要求 results/failed/truncated')
+check(pureExtractTool.output.schema.properties?.results?.items?.additionalProperties === false, 'extract 输出条目 schema 也封闭')
+check(pureMapTool.output.schema.additionalProperties === false, 'map 输出 schema 封闭(additionalProperties:false)')
+check(hasRequired(pureMapTool.output.schema, ['baseUrl', 'urls', 'truncated']), 'map 输出要求 baseUrl/urls/truncated')
+check(pureCrawlTool.output.schema.additionalProperties === false, 'crawl 输出 schema 封闭(additionalProperties:false)')
+check(hasRequired(pureCrawlTool.output.schema, ['baseUrl', 'pages', 'truncated']), 'crawl 输出要求 baseUrl/pages/truncated')
+check(pureCrawlTool.output.schema.properties?.pages?.items?.additionalProperties === false, 'crawl 输出条目 schema 也封闭')
+check(
+  Object.values(toolFor).every(definition => typeof definition.execute === 'function'
+    && typeof definition.output.render === 'function'
+    && typeof definition.output.presentationMeta === 'function'
+    && definition.host === 'independent'),
+  '三个工具都可执行、声明 render/presentationMeta 且 host=independent',
+)
+check(pureExtractTool.isConcurrencySafe({ urls: ['https://example.com'] }) === true, '合法调用被判定为可并行')
+check(pureExtractTool.isConcurrencySafe({}) === false, 'schema 非法参数下不声明可并行')
+
+// 7b) 注册接线：apply 必须把 provider 与三个工具分别注册到对应服务。
+const registeredProviders = []
+const registeredTools = []
+const registrationCtx = {
+  web: { registerSearchProvider: provider => registeredProviders.push(provider) },
+  tools: { register: definition => registeredTools.push(definition) },
+  get: () => undefined,
+}
+apply(registrationCtx, Config({}))
+check(registeredProviders.length === 1 && registeredProviders[0].id === 'tavily', 'apply 把搜索 provider 注册进 web seam')
+check(
+  sameJson(registeredTools.map(definition => definition.name),
+    [TAVILY_TOOL_NAMES.extract, TAVILY_TOOL_NAMES.map, TAVILY_TOOL_NAMES.crawl]),
+  'apply 按 extract/map/crawl 注册三个原生工具',
+)
+check(
+  registeredTools.every(definition => typeof definition.execute === 'function'
+    && definition.output?.schema?.additionalProperties === false),
+  '注册出去的是可直接执行且输出 schema 封闭的完整定义',
+)
+
+// ---- 8) 工具参数校验 ----
+const twentyUrls = Array.from({ length: 20 }, (_, index) => `https://example.com/${index}`)
+const twentyOneUrls = [...twentyUrls, 'https://example.com/20']
+throwsWith(
+  () => assertExtractArgs({ urls: [] }),
+  isToolArgsError,
+  'assertExtractArgs 拒绝空 urls(ToolArgsError)',
+)
+throwsWith(
+  () => assertExtractArgs({ urls: twentyOneUrls }),
+  error => isToolArgsError(error) && error.message.includes('at most 20'),
+  'assertExtractArgs 拒绝 21 个 URL 并说明上限',
+)
+assertExtractArgs({ urls: twentyUrls })
+check(true, 'assertExtractArgs 接受 20 个 URL')
+assertExtractArgs({ urls: ['https://example.com', 'http://example.com', 'https://example.com:8443/a'] })
+check(true, 'assertExtractArgs 接受 http/https 与端口')
+for (const url of ['example.com', 'ftp://example.com', 'javascript:alert(1)', '', 'file:///etc/passwd']) {
+  throwsWith(() => assertExtractArgs({ urls: [url] }), isToolArgsError, `assertExtractArgs 拒绝非 http(s) URL（${JSON.stringify(url)}）`)
+}
+throwsWith(
+  () => assertExtractArgs({ urls: ['https://ok.example', 'nope'] }),
+  error => isToolArgsError(error) && error.violations?.length === 1,
+  'assertExtractArgs 逐项报告非法 URL（带 violations 明细）',
+)
+
+assertMapArgs({ url: 'https://example.com' })
+check(true, 'assertMapArgs 接受最小参数')
+assertMapArgs({ url: 'https://example.com', maxDepth: 5, limit: 1 })
+check(true, 'assertMapArgs 接受边界参数(maxDepth=5/limit=1)')
+throwsWith(() => assertMapArgs({ url: 'example.com' }), isToolArgsError, 'assertMapArgs 拒绝非绝对 url')
+for (const maxDepth of [0, 6, 2.5, -1]) {
+  throwsWith(() => assertMapArgs({ url: 'https://example.com', maxDepth }), isToolArgsError, `assertMapArgs 拒绝越界 maxDepth=${maxDepth}`)
+}
+for (const limit of [0, -1, 1.5]) {
+  throwsWith(() => assertMapArgs({ url: 'https://example.com', limit }), isToolArgsError, `assertMapArgs 拒绝非法 limit=${limit}`)
 }
 
-// ---- 可用性判定 ----
+assertCrawlArgs({ url: 'https://example.com' })
+check(true, 'assertCrawlArgs 接受最小参数')
+assertCrawlArgs({ url: 'https://example.com', maxDepth: 5, limit: 100 })
+check(true, 'assertCrawlArgs 接受边界参数(maxDepth=5/limit=100)')
+throwsWith(() => assertCrawlArgs({ url: 'nope' }), isToolArgsError, 'assertCrawlArgs 拒绝非绝对 url')
+for (const maxDepth of [0, 6, 2.5, -1]) {
+  throwsWith(() => assertCrawlArgs({ url: 'https://example.com', maxDepth }), isToolArgsError, `assertCrawlArgs 拒绝越界 maxDepth=${maxDepth}`)
+}
+for (const limit of [0, 101, 1.5]) {
+  throwsWith(() => assertCrawlArgs({ url: 'https://example.com', limit }), isToolArgsError, `assertCrawlArgs 拒绝非法 limit=${limit}`)
+}
+
+// ---- 9) 工具请求体 ----
+const withSettings = patch => toToolSettings({ ...defaults, ...patch })
+check(
+  sameJson(buildExtractBody({ urls: ['https://example.com'] }, defaultToolSettings), {
+    urls: ['https://example.com'],
+    extract_depth: 'basic',
+    format: 'markdown',
+  }),
+  'extract body 缺省取设置值且不带 query',
+)
+check(
+  sameJson(
+    buildExtractBody({ urls: ['https://example.com'], query: 'rank', depth: 'advanced', format: 'text' }, defaultToolSettings),
+    { urls: ['https://example.com'], query: 'rank', extract_depth: 'advanced', format: 'text' },
+  ),
+  'extract body 用参数覆盖设置',
+)
+check(!Object.hasOwn(buildExtractBody({ urls: ['https://example.com'], query: '' }, defaultToolSettings), 'query'), '空 query 不出现在 extract body')
+
+const mapBudget = withSettings({ mapLimit: 3, crawlMaxDepth: 3, crawlMaxBreadth: 7 })
+check(
+  sameJson(buildMapBody({ url: 'https://example.com' }, mapBudget), {
+    url: 'https://example.com',
+    max_depth: 3,
+    max_breadth: 7,
+    limit: 3,
+  }),
+  'map body 缺省取设置(crawlMaxDepth/crawlMaxBreadth/mapLimit)',
+)
+check(
+  sameJson(buildMapBody({ url: 'https://example.com', instructions: 'docs', maxDepth: 1 }, mapBudget), {
+    url: 'https://example.com',
+    instructions: 'docs',
+    max_depth: 1,
+    max_breadth: 7,
+    limit: 3,
+  }),
+  'map body 用参数覆盖深度与 instructions;limit 仍受配置上限约束',
+)
+check(buildMapBody({ url: 'https://example.com', limit: 10 }, mapBudget).limit === 3, 'map body 的 limit 被配置上限压到 3（参数不得越权）')
+check(buildMapBody({ url: 'https://example.com', limit: 1 }, mapBudget).limit === 1, 'map body 允许参数要更少(limit=1)')
+check(!Object.hasOwn(buildMapBody({ url: 'https://example.com', instructions: '' }, mapBudget), 'instructions'), '空 instructions 不出现在 map body')
+check(buildMapBody({ url: 'https://example.com', limit: 999 }, withSettings({ mapLimit: 500 })).limit === 500, 'map body 的 limit 不超过 Tavily 硬上限 500')
+
+const crawlBudget = withSettings({
+  crawlLimit: 2,
+  crawlMaxDepth: 3,
+  crawlMaxBreadth: 7,
+  timeoutSeconds: 45,
+  extractDepth: 'advanced',
+  extractFormat: 'text',
+})
+check(
+  sameJson(buildCrawlBody({ url: 'https://example.com' }, crawlBudget), {
+    url: 'https://example.com',
+    max_depth: 3,
+    max_breadth: 7,
+    limit: 2,
+    extract_depth: 'advanced',
+    format: 'text',
+    timeout: 45,
+  }),
+  'crawl body 缺省取设置(深度/广度/页面预算/抽取深度与格式/超时)',
+)
+check(
+  sameJson(buildCrawlBody({ url: 'https://example.com', instructions: 'find', maxDepth: 1 }, crawlBudget), {
+    url: 'https://example.com',
+    instructions: 'find',
+    max_depth: 1,
+    max_breadth: 7,
+    limit: 2,
+    extract_depth: 'advanced',
+    format: 'text',
+    timeout: 45,
+  }),
+  'crawl body 用参数覆盖深度与 instructions;limit 仍受配置上限约束',
+)
+check(buildCrawlBody({ url: 'https://example.com', limit: 10 }, crawlBudget).limit === 2, 'crawl body 的 limit 被配置上限压到 2（参数不得越权）')
+check(buildCrawlBody({ url: 'https://example.com', limit: 1 }, crawlBudget).limit === 1, 'crawl body 允许参数要更少(limit=1)')
+check(
+  [5, 10, 120, 150, 300]
+    .map(timeoutSeconds => buildCrawlBody({ url: 'https://example.com' }, withSettings({ timeoutSeconds })).timeout)
+    .join(',') === '10,10,120,150,150',
+  'crawl body 的 timeout 夹在 Tavily 的 10–150 区间',
+)
+check(!Object.hasOwn(buildCrawlBody({ url: 'https://example.com' }, crawlBudget), 'query'), 'crawl body 不携带 extract 的 query')
+
+// ---- 10) 工具 execute 接线 ----
+// 10a) 假 transport：execute 必须把 body/settings/signal 原样交给 transport，产出 canonical value。
+/** A recording runtime double: replies with `reply`, or throws `failure` instead. */
+function recordingToolRuntime({ settings = defaultToolSettings, reply = {}, failure } = {}) {
+  const calls = []
+  return {
+    calls,
+    runtime: {
+      settings: () => settings,
+      async post(path, requestBody, callSettings, signal) {
+        calls.push({ path, body: requestBody, settings: callSettings, signal })
+        if (failure !== undefined) throw failure
+        return reply
+      },
+    },
+  }
+}
+
+const extractRecorder = recordingToolRuntime({
+  reply: {
+    results: [{ url: 'https://a.example', raw_content: 'alpha' }],
+    failed_results: [{ url: 'https://b.example', error: 'blocked' }],
+  },
+})
+const abortController = new AbortController()
+const extractValue = await defineExtractTool(extractRecorder.runtime).execute(
+  { urls: ['https://a.example', 'https://b.example'] },
+  { signal: abortController.signal },
+)
+check(extractRecorder.calls.length === 1 && extractRecorder.calls[0].path === '/extract', 'execute 只向 /extract 发一次请求')
+check(
+  sameJson(extractRecorder.calls[0].body,
+    buildExtractBody({ urls: ['https://a.example', 'https://b.example'] }, defaultToolSettings)),
+  'execute 发出的 body 由 buildExtractBody 构造',
+)
+check(extractRecorder.calls[0].settings === defaultToolSettings, 'execute 把本次调用的设置快照交给 transport')
+check(extractRecorder.calls[0].signal === abortController.signal, 'execute 把调用方 signal 转发给 transport')
+check(
+  sameJson(extractValue, {
+    results: [{ url: 'https://a.example', content: 'alpha', truncated: false }],
+    failed: [{ url: 'https://b.example', error: 'blocked' }],
+    truncated: false,
+  }),
+  'execute 用 toExtractValue 产出 canonical value',
+)
+
+const mapRecorder = recordingToolRuntime({
+  settings: withSettings({ mapLimit: 3 }),
+  reply: { base_url: 'https://example.com', results: ['https://example.com/a', 'https://example.com/b', 'https://example.com/c'] },
+})
+const mapValue = await defineMapTool(mapRecorder.runtime).execute({ url: 'https://example.com', limit: 10 }, {})
+check(mapRecorder.calls[0].path === '/map' && mapRecorder.calls[0].body.limit === 3, 'execute 的 map limit 被配置上限压到 3（参数 10 不得越权）')
+check(mapValue.urls.length === 3 && mapValue.truncated === true, 'map 响应达到预算 → truncated=true')
+
+const crawlRecorder = recordingToolRuntime({
+  settings: withSettings({ crawlLimit: 2, timeoutSeconds: 300, extractDepth: 'advanced', extractFormat: 'text' }),
+  reply: { base_url: 'https://example.com', results: [{ url: 'https://example.com/a', raw_content: 'page' }] },
+})
+const crawlValue = await defineCrawlTool(crawlRecorder.runtime).execute({ url: 'https://example.com', limit: 10 }, {})
+check(crawlRecorder.calls[0].path === '/crawl', 'execute 只向 /crawl 发请求')
+check(crawlRecorder.calls[0].body.limit === 2 && crawlRecorder.calls[0].body.timeout === 150, 'execute 的 crawl body 用配置页面上限与 10–150 超时')
+check(sameJson(crawlValue, {
+  baseUrl: 'https://example.com',
+  pages: [{ url: 'https://example.com/a', content: 'page', truncated: false }],
+  truncated: false,
+}), 'execute 用 toCrawlValue 产出 canonical value')
+
+const disabledRecorder = recordingToolRuntime({ settings: withSettings({ toolsEnabled: false }) })
+await rejectsWith(
+  () => defineExtractTool(disabledRecorder.runtime).execute({ urls: ['https://example.com'] }, {}),
+  error => error instanceof TavilyToolError && error.code === 'TAVILY_TOOLS_DISABLED',
+  'toolsEnabled=false 时 execute 抛 TAVILY_TOOLS_DISABLED',
+)
+check(disabledRecorder.calls.length === 0, '被禁用的工具不发起任何请求')
+throwsWith(
+  () => assertToolsEnabled(withSettings({ toolsEnabled: false })),
+  error => error instanceof TavilyToolError && error.code === 'TAVILY_TOOLS_DISABLED',
+  'assertToolsEnabled 在关闭时抛 TAVILY_TOOLS_DISABLED',
+)
+assertToolsEnabled(defaultToolSettings)
+check(true, 'assertToolsEnabled 在开启时放行')
+
+const invalidRecorder = recordingToolRuntime()
+await rejectsWith(
+  () => defineExtractTool(invalidRecorder.runtime).execute({ urls: [] }, {}),
+  isToolArgsError,
+  '空 urls 在 execute 处被 ToolArgsError 拒绝',
+)
+await rejectsWith(
+  () => defineMapTool(invalidRecorder.runtime).execute({}, {}),
+  isToolArgsError,
+  '缺 url 的 map 参数被 schema 校验拒绝',
+)
+await rejectsWith(
+  () => defineCrawlTool(invalidRecorder.runtime).execute({ url: 'https://example.com', limit: 101 }, {}),
+  isToolArgsError,
+  '越界 limit 的 crawl 参数被 ToolArgsError 拒绝',
+)
+check(invalidRecorder.calls.length === 0, '参数非法时不发起任何请求')
+
+const transportError = new TavilyToolError('Tavily API error (HTTP 429)', 'TAVILY_HTTP_ERROR')
+const failingRecorder = recordingToolRuntime({ failure: transportError })
+await rejectsWith(
+  () => defineExtractTool(failingRecorder.runtime).execute({ urls: ['https://example.com'] }, {}),
+  error => error === transportError,
+  'transport 抛出的 TavilyToolError 原样上抛',
+)
+
+// 10b) createToolRuntime：真实 transport 的凭证、HTTP 错误词汇与取消传播（假 fetch，不联网）。
+/** Run `run` while `fetch` is replaced by `impl`; records every call and always restores. */
+async function withFetch(impl, run) {
+  const originalFetch = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    const call = { url: String(url), init }
+    calls.push(call)
+    return impl(call)
+  }
+  try {
+    return { result: await run(), calls }
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+}
+/** Settle a promise into `{ value }` / `{ error }` so an expected rejection stays a PASS. */
+const capture = async (thunk) => {
+  try { return { value: await thunk() } } catch (error) { return { error } }
+}
+const jsonResponse = payload => new Response(JSON.stringify(payload), { status: 200, headers: { 'content-type': 'application/json' } })
+
+const keylessRuntime = createToolRuntime({ settings: () => defaultToolSettings, apiKey: async () => undefined })
+await rejectsWith(
+  () => keylessRuntime.post('/extract', { urls: ['https://example.com'] }, defaultToolSettings),
+  error => error instanceof TavilyToolError && error.code === 'TAVILY_KEY_MISSING',
+  'createToolRuntime 无 key 时抛 TAVILY_KEY_MISSING',
+)
+
+const literalSettings = { ...defaultToolSettings, apiKey: 'tvly-literal' }
+const literalKeyRuntime = createToolRuntime({
+  settings: () => literalSettings,
+  apiKey: async () => { throw new Error('字面 key 存在时不应再解析凭证引用') },
+})
+const literalKeyCall = await withFetch(
+  () => jsonResponse({ results: [{ url: 'https://example.com', raw_content: 'body' }], failed_results: [] }),
+  () => capture(() => literalKeyRuntime.post('/extract', { urls: ['https://example.com'] }, literalSettings)),
+)
+check(literalKeyCall.calls.length === 1 && literalKeyCall.calls[0].url === 'https://api.tavily.com/extract', 'createToolRuntime POST 到 {baseURL}{path}')
+check(literalKeyCall.calls[0]?.init.method === 'POST' && literalKeyCall.calls[0]?.init.redirect === 'error', 'transport 用 POST 且拒绝重定向(不让 token 重放)')
+check(literalKeyCall.calls[0]?.init.headers.authorization === 'Bearer tvly-literal', 'transport 用字面 key 发 Bearer')
+check(literalKeyCall.calls[0]?.init.headers['user-agent'] === USER_AGENT, 'transport 带插件 User-Agent')
+check(sameJson(literalKeyCall.result.value, { results: [{ url: 'https://example.com', raw_content: 'body' }], failed_results: [] }), 'transport 返回解码后的 JSON')
+
+const keyedRuntime = createToolRuntime({ settings: () => defaultToolSettings, apiKey: async () => 'tvly-secret' })
+const httpErrorCall = await withFetch(
+  () => new Response(JSON.stringify({ detail: 'quota exceeded' }), { status: 429 }),
+  () => capture(() => keyedRuntime.post('/extract', {}, defaultToolSettings)),
+)
+check(
+  httpErrorCall.result.error instanceof TavilyToolError
+  && httpErrorCall.result.error.code === 'TAVILY_HTTP_ERROR'
+  && httpErrorCall.result.error.message.includes('quota exceeded'),
+  'HTTP 非 2xx → TAVILY_HTTP_ERROR 并保留响应 detail',
+)
+const badBodyCall = await withFetch(
+  () => new Response('not json', { status: 200 }),
+  () => capture(() => keyedRuntime.post('/extract', {}, defaultToolSettings)),
+)
+check(
+  badBodyCall.result.error instanceof TavilyToolError && badBodyCall.result.error.code === 'TAVILY_INVALID_RESPONSE',
+  '响应体不是 JSON → TAVILY_INVALID_RESPONSE',
+)
+const abortedController = new AbortController()
+abortedController.abort()
+const abortedCall = await withFetch(
+  () => { throw new DOMException('aborted', 'AbortError') },
+  () => capture(() => keyedRuntime.post('/extract', {}, defaultToolSettings, abortedController.signal)),
+)
+check(
+  abortedCall.result.error instanceof DOMException && abortedCall.result.error.name === 'AbortError',
+  '调用方取消原样传播(不包装成 TavilyToolError)',
+)
+
+// ---- 11) 工具响应映射 ----
+const mixedExtract = toExtractValue({
+  response_time: 0.2,
+  results: [
+    { url: 'https://a.example', raw_content: 'A' },
+    { raw_content: 'no url, dropped' },
+    { url: 'https://b.example' },
+  ],
+  failed_results: [
+    { url: 'https://bad.example', error: 'timeout' },
+    { error: 'no url, dropped' },
+  ],
+}, 1000)
+check(mixedExtract.results.length === 2, 'extract 丢弃无 url 的成功条目')
+check(mixedExtract.results[1].content === '' && mixedExtract.results[1].truncated === false, '缺 raw_content 时内容为空串且不算截断')
+check(mixedExtract.failed.length === 1 && mixedExtract.failed[0].error === 'timeout', 'extract 保留失败条目并丢弃无 url 的失败条目')
+check(mixedExtract.truncated === false, 'extract 无截断时 truncated=false')
+const cappedExtract = toExtractValue({ results: [{ url: 'https://a.example', raw_content: 'z'.repeat(50) }], failed_results: [] }, 20)
+check(cappedExtract.results[0].content.length === 20 && cappedExtract.results[0].content.endsWith('…') && cappedExtract.results[0].truncated, 'extract 按 maxChars 截断(含省略号)并标记页面截断')
+check(cappedExtract.truncated === true, 'extract 任一页面截断 → 整体 truncated=true')
+const atLimitExtract = toExtractValue({ results: [{ url: 'https://a.example', raw_content: 'x'.repeat(20) }], failed_results: [] }, 20)
+check(atLimitExtract.results[0].truncated === false && atLimitExtract.results[0].content.length === 20, '正好等于上限不截断')
+check(sameJson(capContent('abc', 3), { content: 'abc', truncated: false }) && sameJson(capContent('abcdef', 4), { content: 'abc…', truncated: true }), 'capContent 的截断口径与映射一致')
+
+const mixedMap = toMapValue({ base_url: 'https://docs.example', results: ['https://a', 42, null, { url: 'https://x' }, 'https://b'] }, 2)
+check(sameJson(mixedMap, { baseUrl: 'https://docs.example', urls: ['https://a', 'https://b'], truncated: true }), 'map 过滤非字符串并保留 base_url;达到 limit → truncated=true')
+check(toMapValue({ results: ['https://a'] }, 5).truncated === false, 'map 未达 limit → truncated=false')
+check(toMapValue({ results: [] }, 1).baseUrl === '' && toMapValue({ results: [] }, 1).truncated === false, 'map 缺 base_url 时回落空串')
+
+const mixedCrawl = toCrawlValue({
+  base_url: 'https://example.com',
+  results: [
+    { url: 'https://example.com/a', raw_content: 'A'.repeat(40) },
+    { url: 7 },
+    { url: 'https://example.com/b', raw_content: 'B' },
+  ],
+}, 20, 5)
+check(mixedCrawl.pages.length === 2, 'crawl 丢弃无字符串 url 的条目')
+check(mixedCrawl.pages[0].content.length === 20 && mixedCrawl.pages[0].truncated === true, 'crawl 按 maxChars 截断页面内容')
+check(mixedCrawl.truncated === true, 'crawl 任一页面截断 → 整体 truncated=true')
+check(toCrawlValue({ results: [{ url: 'https://a', raw_content: 'short' }] }, 100, 10).truncated === false, 'crawl 未达 limit 且未截断 → truncated=false')
+check(toCrawlValue({ results: [{ url: 'https://a' }, { url: 'https://b' }] }, 100, 2).truncated === true, 'crawl 页面数达到 limit → truncated=true')
+check(toCrawlValue({ results: [] }, 100, 10).baseUrl === '', 'crawl 缺 base_url 时回落空串')
+
+for (const [label, fn] of [
+  ['extract 返回 null', () => toExtractValue(null, 10)],
+  ['extract 缺 results', () => toExtractValue({ failed_results: [] }, 10)],
+  ['extract 缺 failed_results', () => toExtractValue({ results: [] }, 10)],
+  ['extract results 不是数组', () => toExtractValue({ results: 'nope', failed_results: [] }, 10)],
+  ['map 返回 null', () => toMapValue(null, 10)],
+  ['map results 不是数组', () => toMapValue({ results: {} }, 10)],
+  ['crawl 返回 null', () => toCrawlValue(null, 10, 5)],
+  ['crawl results 不是数组', () => toCrawlValue({ results: 42 }, 10, 5)],
+]) throwsWith(fn, isInvalidTavilyResponse, `${label} → TavilyToolError(TAVILY_INVALID_RESPONSE)`)
+
+// ---- 12) 工具渲染与 presentationMeta ----
+const renderValue = toExtractValue({
+  results: [
+    { url: 'https://a.example', raw_content: 'alpha' },
+    { url: 'https://b.example', raw_content: 'bravo' },
+  ],
+  failed_results: [{ url: 'https://bad.example', error: 'blocked' }],
+}, 100)
+const extractBlocks = renderExtract(renderValue)
+check(Array.isArray(extractBlocks) && extractBlocks.length === 1 && extractBlocks[0].type === 'text' && typeof extractBlocks[0].text === 'string', 'renderExtract 返回单个 text block')
+const extractText = extractBlocks[0].text
+check(extractText.includes('2 succeeded, 1 failed'), 'extract 渲染带成功/失败数量')
+check(extractText.includes('https://a.example') && extractText.includes('https://b.example'), 'extract 渲染带每个成功 URL 与内容')
+check(extractText.includes('Failed URLs:') && extractText.includes('- https://bad.example: blocked'), 'extract 渲染带失败 URL 列表')
+check(!/[❯\u001b]/.test(extractText), 'extract 渲染文本不含 UI 标记/ANSI')
+
+const renderMapValue = toMapValue({ base_url: 'https://docs.example', results: ['https://docs.example/a', 'https://docs.example/b'] }, 5)
+const mapBlocks = renderMap(renderMapValue)
+check(mapBlocks.length === 1 && mapBlocks[0].type === 'text', 'renderMap 返回单个 text block')
+check(mapBlocks[0].text.includes('2 URLs') && mapBlocks[0].text.includes('https://docs.example/a') && mapBlocks[0].text.includes('https://docs.example/b'), 'map 渲染带数量与每个 URL')
+check(!/[❯\u001b]/.test(mapBlocks[0].text), 'map 渲染文本不含 UI 标记/ANSI')
+
+const renderCrawlValue = toCrawlValue({
+  base_url: 'https://example.com',
+  results: [
+    { url: 'https://example.com/a', raw_content: 'page one' },
+    { url: 'https://example.com/b', raw_content: 'page two' },
+  ],
+}, 100, 5)
+const crawlBlocks = renderCrawl(renderCrawlValue)
+check(crawlBlocks.length === 1 && crawlBlocks[0].type === 'text', 'renderCrawl 返回单个 text block')
+check(crawlBlocks[0].text.includes('2 pages') && crawlBlocks[0].text.includes('--- [1] https://example.com/a ---') && crawlBlocks[0].text.includes('page one'), 'crawl 渲染带数量、页面标题行与内容')
+check(!/[❯\u001b]/.test(crawlBlocks[0].text), 'crawl 渲染文本不含 UI 标记/ANSI')
+
+const extractMeta = extractPresentationMeta(renderValue)
+check(sameJson(Object.keys(extractMeta).sort(), ['entries', 'failed', 'kind', 'succeeded', 'truncated']), 'extract meta 形状固定(kind/计数/entries/truncated)')
+check(extractMeta.kind === 'extract' && extractMeta.succeeded === 2 && extractMeta.failed === 1 && extractMeta.truncated === false, 'extract meta 计数正确')
+check(extractMeta.entries.length === 3 && extractMeta.entries[0].status === 'ok' && extractMeta.entries[2].status === 'failed', 'extract meta 逐 URL 记录 ok/failed')
+check(sameJson(JSON.parse(JSON.stringify(extractMeta)), extractMeta), 'extract meta 可 JSON 序列化不丢字段')
+const manyExtract = toExtractValue({
+  results: Array.from({ length: 60 }, (_, index) => ({ url: `https://example.com/${index}`, raw_content: 'x' })),
+  failed_results: [],
+}, 100)
+check(extractPresentationMeta(manyExtract).entries.length === 50, 'extract meta 的 entries 封顶 50 条')
+
+const mapMeta = mapPresentationMeta(renderMapValue)
+check(sameJson(Object.keys(mapMeta).sort(), ['baseUrl', 'count', 'kind', 'sample', 'truncated']), 'map meta 形状固定(kind/baseUrl/计数/sample/truncated)')
+check(mapMeta.kind === 'map' && mapMeta.count === 2 && mapMeta.sample.length === 2, 'map meta 计数与 sample 正确')
+check(sameJson(JSON.parse(JSON.stringify(mapMeta)), mapMeta), 'map meta 可 JSON 序列化不丢字段')
+const manyMap = toMapValue({ results: Array.from({ length: 25 }, (_, index) => `https://example.com/${index}`) }, 50)
+check(mapPresentationMeta(manyMap).sample.length === 20, 'map meta 的 sample 封顶 20 条')
+
+const crawlMeta = crawlPresentationMeta(renderCrawlValue)
+check(sameJson(Object.keys(crawlMeta).sort(), ['baseUrl', 'entries', 'kind', 'pages', 'truncated']), 'crawl meta 形状固定(kind/baseUrl/计数/entries/truncated)')
+check(crawlMeta.kind === 'crawl' && crawlMeta.pages === 2 && crawlMeta.entries.length === 2, 'crawl meta 计数与 entries 正确')
+check(sameJson(JSON.parse(JSON.stringify(crawlMeta)), crawlMeta), 'crawl meta 可 JSON 序列化不丢字段')
+
+check(sameJson(pureExtractTool.output.render({}, renderValue), renderExtract(renderValue)), 'extract 工具的 render 委托 renderExtract')
+check(sameJson(pureExtractTool.output.presentationMeta({}, renderValue), extractPresentationMeta(renderValue)), 'extract 工具的 presentationMeta 委托 extractPresentationMeta')
+check(sameJson(pureMapTool.output.render({}, renderMapValue), renderMap(renderMapValue)), 'map 工具的 render 委托 renderMap')
+check(sameJson(pureMapTool.output.presentationMeta({}, renderMapValue), mapPresentationMeta(renderMapValue)), 'map 工具的 presentationMeta 委托 mapPresentationMeta')
+check(sameJson(pureCrawlTool.output.render({}, renderCrawlValue), renderCrawl(renderCrawlValue)), 'crawl 工具的 render 委托 renderCrawl')
+check(sameJson(pureCrawlTool.output.presentationMeta({}, renderCrawlValue), crawlPresentationMeta(renderCrawlValue)), 'crawl 工具的 presentationMeta 委托 crawlPresentationMeta')
+
+// ---- 13) 工具错误词汇与已删除的 MCP 交接导出 ----
+const toolError = new TavilyToolError('boom', 'TAVILY_HTTP_ERROR')
+check(toolError instanceof HarnessError && toolError instanceof Error, 'TavilyToolError 继承 HarnessError')
+check(toolError.code === 'TAVILY_HTTP_ERROR' && toolError.message === 'boom', 'TavilyToolError 保留稳定 code 与人类可读消息')
+const cause = new Error('cause')
+check(new TavilyToolError('x', 'TAVILY_REQUEST_FAILED', { cause }).cause === cause, 'TavilyToolError 支持 cause 链')
+check(
+  ['TAVILY_KEY_MISSING', 'TAVILY_TOOLS_DISABLED', 'TAVILY_TIMEOUT', 'TAVILY_REQUEST_FAILED', 'TAVILY_HTTP_ERROR', 'TAVILY_INVALID_RESPONSE']
+    .every(code => new TavilyToolError('x', code).code === code),
+  '六个 TAVILY_* 错误码原样保留',
+)
+const hostExports = await import('../lib/index.js')
+check(!('TAVILY_MCP_TOOLS' in hostExports) && !('mcpHandoffText' in hostExports), 'MCP 交接模式的导出已删除')
+check('defineExtractTool' in hostExports && 'defineMapTool' in hostExports && 'defineCrawlTool' in hostExports, '三个工具的 define 函数作为公开 seam 导出')
+
+// ---- 搜索可用性判定 ----
 const withResolver = { ...project({}), resolveApiKey: async () => 'k' }
 check(new TavilySearchProvider(() => withResolver).available(), '有解析器时可用')
 check(new TavilySearchProvider(() => project({})).available() === false, '既无字面 key 也无解析器时不可用')
 check(new TavilySearchProvider(() => ({ ...withResolver, baseURL: 'nope' })).available() === false, '相对 URL 时不可用')
 check(new TavilySearchProvider(() => ({ ...withResolver, maxResults: 0 })).available() === false, '结果上限非法时不可用')
 
-// ---- 错误分类 ----
+// ---- 搜索错误分类 ----
 const aborted = toProviderError(new DOMException('aborted', 'AbortError'), 'ctx')
 check(aborted.code === 'WEB_ABORTED', '取消被映射为 WEB_ABORTED')
 const failedError = toProviderError(new Error('boom'), 'Tavily search request failed')
 check(failedError.code === 'WEB_PROVIDER_ERROR' && failedError.message.includes('boom'), '其它故障映射为 WEB_PROVIDER_ERROR 并保留原因')
 
 // ---- 可选：真实请求 ----
-if (process.argv.includes('--live') && process.env.TAVILY_API_KEY) {
-  const live = new TavilySearchProvider(() => ({
+/** `--live` 的 key：优先环境变量，其次 `~/.dsh/.credentials.yaml` 的同名条目。 */
+function liveApiKey() {
+  const fromEnvironment = process.env.TAVILY_API_KEY
+  if (fromEnvironment !== undefined && fromEnvironment.length > 0) return fromEnvironment
+  try {
+    const credentials = readFileSync(join(homedir(), '.dsh', '.credentials.yaml'), 'utf8')
+    const match = /^\s*TAVILY_API_KEY:\s*(.+?)\s*$/m.exec(credentials)
+    return match?.[1]?.replace(/^['"]|['"]$/g, '')
+  } catch {
+    return undefined
+  }
+}
+const liveKey = process.argv.includes('--live') ? liveApiKey() : undefined
+if (liveKey !== undefined) {
+  const liveOptions = {
     ...project({ maxResults: 2 }),
-    resolveApiKey: async () => process.env.TAVILY_API_KEY,
-  }))
-  const result = await live.search({ query: 'DeepSeek Harness 插件开发', maxResults: 5 })
-  check(result.sources.length > 0 && result.sources.length <= 2, `真实搜索返回 ${result.sources.length} 条（≤ 配置上限 2）`)
-  check(typeof result.sources[0]?.url === 'string' && result.sources[0].url.startsWith('http'), '真实结果的 URL 可用')
+    resolveApiKey: async () => liveKey,
+  }
+  const live = new TavilySearchProvider(() => liveOptions)
+  // 网络故障会被收成可读的 FAIL（而不是未捕获异常），线上偶发超时也能看到汇总。
+  const liveSearch = await capture(() => live.search({ query: 'DeepSeek Harness 插件开发', maxResults: 5 }))
+  check(
+    liveSearch.error === undefined && liveSearch.value.sources.length > 0 && liveSearch.value.sources.length <= 2,
+    liveSearch.error !== undefined
+      ? `真实搜索失败：${liveSearch.error.message}`
+      : `真实搜索返回 ${liveSearch.value.sources.length} 条（≤ 配置上限 2）`,
+  )
+  check(
+    liveSearch.error === undefined
+    && typeof liveSearch.value.sources[0]?.url === 'string'
+    && liveSearch.value.sources[0].url.startsWith('http'),
+    '真实搜索结果的 URL 可用',
+  )
+
+  // 工具走真实 createToolRuntime（真实 HTTP）；不跑 crawl（费用/耗时）。
+  const liveRuntime = createToolRuntime({ settings: () => defaultToolSettings, apiKey: async () => liveKey })
+  const liveExtract = await capture(() => defineExtractTool(liveRuntime).execute({ urls: ['https://example.com'] }, {}))
+  check(
+    liveExtract.error === undefined && liveExtract.value.results.length >= 1 && liveExtract.value.results[0].content.length > 0,
+    liveExtract.error !== undefined
+      ? `真实 extract 失败：${liveExtract.error.message}`
+      : `真实 extract 返回 ${liveExtract.value.results.length} 个页面且内容非空`,
+  )
+  const liveMap = await capture(() => defineMapTool(liveRuntime).execute({ url: 'https://example.com', limit: 5 }, {}))
+  check(
+    liveMap.error === undefined
+    && Array.isArray(liveMap.value.urls)
+    && liveMap.value.urls.every(url => typeof url === 'string')
+    && liveMap.value.urls.length <= 5,
+    liveMap.error !== undefined
+      ? `真实 map 失败：${liveMap.error.message}`
+      : `真实 map 返回 ${liveMap.value.urls.length} 个 URL 的数组（≤ limit 5）`,
+  )
+  check(
+    liveMap.error === undefined && liveMap.value.baseUrl.includes('example.com'),
+    liveMap.error !== undefined ? '真实 map 的 base_url 不可用（请求失败）' : `真实 map 返回 base_url（${liveMap.value.baseUrl}）`,
+  )
 } else {
-  console.log('SKIP  真实请求（加 --live 且设置 TAVILY_API_KEY 时执行）')
+  console.log('SKIP  真实请求（加 --live 且环境变量或 ~/.dsh/.credentials.yaml 提供 TAVILY_API_KEY 时执行）')
 }
 
-// ---- 7) 卡片字段表与宿主是单一事实源 ----
+// ---- 14) 卡片字段表与宿主是单一事实源 ----
 const hostDefaults = Config({})
 const NO_SCHEMA_DEFAULT = new Set(['apiKey', 'timeRange', 'startDate', 'endDate'])
 // 文案不再内联在字段表里:每个可见字符串都经 Client locale 服务取词,所以这里
@@ -221,6 +938,16 @@ check(sameValues(fieldSpec('timeRange').options, TAVILY_TIME_RANGES), '时间范
 check(fieldSpec('maxResults').min === 1 && fieldSpec('maxResults').max === 20, 'maxResults 上下限与 schema 一致')
 check(fieldSpec('chunksPerSource').max === 3, 'chunksPerSource 上限与 schema 一致')
 check(fieldSpec('snippetMaxChars').min === 16, 'snippetMaxChars 下限与 schema 一致')
+check(fieldSpec('toolsEnabled').kind === 'boolean', 'toolsEnabled 是 boolean 字段')
+check(sameValues(fieldSpec('extractDepth').options, TAVILY_EXTRACT_DEPTHS), 'extractDepth 选项与宿主词汇表一致(同一份 shared 源)')
+check(sameValues(fieldSpec('extractFormat').options, TAVILY_EXTRACT_FORMATS), 'extractFormat 选项与宿主词汇表一致(同一份 shared 源)')
+check(fieldSpec('timeoutSeconds').min === 5 && fieldSpec('timeoutSeconds').max === 300, 'timeoutSeconds 上下限与 schema 一致')
+check(fieldSpec('contentMaxChars').min === 1000, 'contentMaxChars 下限与 schema 一致')
+check(fieldSpec('crawlLimit').min === 1 && fieldSpec('crawlLimit').max === 100, 'crawlLimit 上下限与 schema 一致')
+check(fieldSpec('crawlMaxDepth').min === 1 && fieldSpec('crawlMaxDepth').max === 5, 'crawlMaxDepth 上下限与 schema 一致')
+check(fieldSpec('crawlMaxBreadth').min === 1 && fieldSpec('crawlMaxBreadth').max === 500, 'crawlMaxBreadth 上下限与 schema 一致')
+check(fieldSpec('mapLimit').min === 1 && fieldSpec('mapLimit').max === 500, 'mapLimit 上下限与 schema 一致')
+check(!FIELDS.some(spec => spec.field === 'useMcp'), '字段表不再包含 useMcp')
 // 宿主 schema 是 z.string().pattern(YYYY_MM_DD)：两个日期字段必须声明 format，
 // 否则 text 控件对任何非空草稿都放行，`2026-1-1` 会一路走到 Save 才被宿主拒绝。
 check(fieldSpec('startDate').format === 'date' && fieldSpec('endDate').format === 'date', 'startDate/endDate 声明 format=date')
@@ -230,7 +957,7 @@ check(
   'startDate/endDate 带各自的非法文案 key',
 )
 
-// ---- 7b) 字典本身:两种语言的 key 集合必须逐字一致(无缺翻译) ----
+// ---- 14b) 字典本身:两种语言的 key 集合必须逐字一致(无缺翻译) ----
 const enKeys = Object.keys(en).sort()
 const zhKeys = Object.keys(zh).sort()
 check(sameValues(enKeys, zhKeys), `en/zh 字典 key 集合完全一致(各 ${enKeys.length} 个 key,无缺翻译)`)
@@ -239,7 +966,7 @@ check(
   '每个字典 key 在 en/zh 里都是非空文案',
 )
 
-// ---- 8) 草稿规则 ----
+// ---- 15) 草稿规则 ----
 const numberSpec = fieldSpec('maxResults')
 check(isValidDraft(numberSpec, '3') && !isValidDraft(numberSpec, '99') && !isValidDraft(numberSpec, 'x'), '数字草稿按上下限校验')
 check(isValidDraft(numberSpec, ''), '空草稿 = 继承 base,始终合法')
@@ -266,14 +993,14 @@ check(isValidDraft(startSpec, ''), '空日期草稿仍然合法(继承 base)')
 check(coerceDraft(startSpec, '2026-01-01') === '2026-01-01', '日期草稿按字符串原样写入(不下发 Date/时间戳)')
 check(coerceDraft(numberSpec, '5') === 5, '数字草稿转成 number')
 check(JSON.stringify(coerceDraft(fieldSpec('includeDomains'), 'a.com, b.com ,')) === '["a.com","b.com"]', 'textlist 草稿去空白去空项')
-check(coerceDraft(fieldSpec('useMcp'), 'true') === true, 'boolean 草稿转成 true')
+check(coerceDraft(fieldSpec('toolsEnabled'), 'true') === true, 'boolean 草稿转成 true')
 check(booleanText(false) === 'false', 'booleanText 生成 wire 形式')
 check(stringOf(['a', 'b']) === 'a, b' && stringOf(3) === '3' && stringOf(undefined) === '', 'stringOf 渲染各层值')
 check(credentialRefIn({ status: 'ready', value: { apiKeyEnv: 'MY_KEY' }, user: {}, writable: true }) === 'MY_KEY', 'credentialRefIn 读取声明的引用')
 check(credentialRefIn({ status: 'ready', value: {}, user: {}, writable: true }) === 'TAVILY_API_KEY', 'credentialRefIn 回落默认引用')
 check(credentialRefOf('X') === 'X' && credentialRefOf({ ref: 'Y' }) === 'Y' && credentialRefOf({}) === undefined, 'credentialRefOf 兼容两种事件载荷')
 
-// ---- 9) 卡片写入器（stub 服务）----
+// ---- 16) 卡片写入器（stub 服务）----
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 
 /**
@@ -295,7 +1022,7 @@ function harness({
   const snapshot = {
     status: 'ready',
     // A real section always carries the schema's defaults, so the stub does too.
-    value: { apiKeyEnv: 'TAVILY_API_KEY', maxResults: 7, topic: 'general', useMcp: false, snippetMaxChars: 600 },
+    value: { apiKeyEnv: 'TAVILY_API_KEY', maxResults: 7, topic: 'general', toolsEnabled: true, snippetMaxChars: 600 },
     user: {},
     writable: true,
   }
@@ -391,10 +1118,10 @@ check(form.shell().invalid === false, '合法日期草稿不标红')
 await form.save()
 check(JSON.stringify(main.state.writes.at(-1)) === '["startDate","2026-01-01"]', '合法日期草稿按字符串写入 scope.set')
 
-form.edit('useMcp', 'true')
-check(form.booleanField('useMcp') === true, 'booleanField 读取草稿')
+form.edit('toolsEnabled', 'false')
+check(form.booleanField('toolsEnabled') === false, 'booleanField 读取草稿')
 form.discard()
-check(form.booleanField('useMcp') === false, 'discard 后回到 section 的值')
+check(form.booleanField('toolsEnabled') === true, 'discard 后回到 section 的值')
 
 const invalidation = main.state.listeners.find(entry => entry?.event === 'credentials/reference-updated')
 const readsBefore = main.state.describeCalls.length
@@ -472,7 +1199,7 @@ await readFailForm.save()
 check(JSON.stringify(readFail.state.writes) === '[["topic","news"]]', '凭证平面故障不影响设置写入')
 readFailForm.dispose()
 
-// ---- 10) 凭证三态(unknown)与来源层(source) ----
+// ---- 17) 凭证三态(unknown)与来源层(source) ----
 // 依据 reference/subsystems/credentials.md:`describe(ref)` 回答
 // `{ configured, source?, writable }`,本地提供方把由启动环境/凭证文件等只读层供值的
 // 引用报告为 `writable:false`;`source` 是 provider 定义的层 id。因此卡片必须把
@@ -547,7 +1274,7 @@ function sameCredential(actual, expected) {
     && actual.source === expected.source
 }
 
-// 10.1 宿主未应答:unknown 为真,且不能把初始的 configured:false 当事实
+// 17.1 宿主未应答:unknown 为真,且不能把初始的 configured:false 当事实
 const unanswered = credentialPlane({ script: [{ pending: true }] })
 const unansweredForm = new CardForm(unanswered.scope, unanswered.remote)
 check(unansweredForm.keyState().unknown === true, '宿主未应答时 keyState().unknown 为真(首帧不宣称"未配置")')
@@ -555,7 +1282,7 @@ await tick()
 check(unansweredForm.keyState().unknown === true && unansweredForm.keyState().configured === false, '等待应答期间保持 unknown,configured 只是"上次已知"')
 unansweredForm.dispose()
 
-// 10.2 describe reject:保留上次已知值,只把 unknown 置真
+// 17.2 describe reject:保留上次已知值,只把 unknown 置真
 const rejected = credentialPlane({
   script: [{ configured: true, writable: false, source: 'env' }, { reject: true }],
 })
@@ -573,7 +1300,7 @@ check(
 )
 rejectedForm.dispose()
 
-// 10.3 应答 ok:false:与 reject 同样进入 unknown,不回落成"未配置"
+// 17.3 应答 ok:false:与 reject 同样进入 unknown,不回落成"未配置"
 const notOk = credentialPlane({
   script: [{ configured: true, writable: true, source: 'file' }, { ok: false }],
 })
@@ -587,7 +1314,7 @@ check(
 )
 notOkForm.dispose()
 
-// 10.4 成功应答省略 source:必须清掉上一次报告的层,不能残留
+// 17.4 成功应答省略 source:必须清掉上一次报告的层,不能残留
 const layerCleared = credentialPlane({
   script: [{ configured: true, writable: false, source: 'env' }, { configured: false, writable: true }],
 })
@@ -602,7 +1329,7 @@ check(
 )
 layerClearedForm.dispose()
 
-// 10.5 同值重复应答不触发多余 publish;值真变了才 publish
+// 17.5 同值重复应答不触发多余 publish;值真变了才 publish
 const steady = credentialPlane({
   script: [
     { configured: true, writable: false, source: 'env' },
@@ -626,7 +1353,7 @@ check(
 )
 steadyForm.dispose()
 
-// 10.6 凭证写入成功、随后的重读失败:写入仍算成功,但状态变 unknown
+// 17.6 凭证写入成功、随后的重读失败:写入仍算成功,但状态变 unknown
 const writeThenFail = credentialPlane({
   script: [{ configured: false, writable: true }, { reject: true }],
 })
@@ -643,8 +1370,8 @@ check(
 )
 writeThenFailForm.dispose()
 
-// 10.7 凭证写入被拒:卡片级 failed 负责呈现,凭证读取状态不被这次拒绝改动
-// (已知状态下的拒绝在 §9 的 refusedCredentialForm 上断言;这里补 unknown 状态。)
+// 17.7 凭证写入被拒:卡片级 failed 负责呈现,凭证读取状态不被这次拒绝改动
+// (已知状态下的拒绝在 §16 的 refusedCredentialForm 上断言;这里补 unknown 状态。)
 const refusedWhileUnknown = credentialPlane({ script: [{ pending: true }], failSet: true })
 const refusedWhileUnknownForm = new CardForm(refusedWhileUnknown.scope, refusedWhileUnknown.remote)
 refusedWhileUnknownForm.editKey('tvly-z')

@@ -12,7 +12,7 @@ Wires [Tavily](https://tavily.com) into DeepSeek Harness's `web_search` tool as 
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![DSH ≥ 0.2.0-rc.2](https://img.shields.io/badge/DSH-%E2%89%A5%200.2.0--rc.2%20%3C%200.3.0--0-blueviolet)](https://github.com/deepseek-ai/deepseek-harness)
-[![Node ≥ 24.9](https://img.shields.io/badge/Node-%E2%89%A5%2024.9-339933)](https://nodejs.org)
+[![Node ≥ 24.22.3](https://img.shields.io/badge/Node-%E2%89%A5%2024.22.3-339933)](https://nodejs.org)
 [![Tavily API](https://img.shields.io/badge/Tavily-API-FF6B35)](https://tavily.com)
 
 </div>
@@ -23,9 +23,18 @@ Wires [Tavily](https://tavily.com) into DeepSeek Harness's `web_search` tool as 
 
 DeepSeek Harness 自带的 `web_search` 工具默认走 DeepSeek 自己的搜索后端。**本插件把后端换成 [Tavily](https://tavily.com)** —— 一个给 AI agent 设计、支持 `include_answer` 自然语言总结、有免费额度、按搜索次数计费的搜索 API。
 
-实现路径:写一个 Cordis 插件,向 `ctx.web.registerSearchProvider(...)` 注册 `TavilySearchProvider`。**全程不修改 DeepSeek Harness 任何源码**。
+实现路径:写一个 Cordis 插件,向 `ctx.web.registerSearchProvider(...)` 注册 `TavilySearchProvider`,并通过 `ctx.tools` 声明 **三个原生工具**(`tavily_extract` / `tavily_map` / `tavily_crawl`)。**全程不修改 DeepSeek Harness 任何源码**。
 
-> ### ⚠️ DSH 版本适配(0.2.0-rc.2 起)
+> ### ⚠️ DSH 版本适配(当前目标 0.3.0-rc.2)
+>
+> **0.3.0 适配要点(本版新增):**
+>
+> - **`engines.dsh` 改为 `^0.3.0-rc.2`**:接受 `0.3.0-rc.2`、后续 `0.3.0-rc.x`、`0.3.0` 与 `0.3.x`;拒绝 `0.2.x` 与 `0.4.0`。官方 `dsh-version.md` 的口径是"以下界写运行版本、预发布后缀精确复制",声明了就单独生效(peer 范围被忽略)。
+> - **搜索提供方现在会出现在设置的「网页搜索与获取」下拉里**:0.3.0 的 `dsh-client-ui-settings-web-search` 用 `remote.web.listProviders()` 构造菜单 —— 官方 id 优先,其余**所有已注册 provider** 排在后面。本插件因此给 provider 加了 `title`(`Tavily`)与多语言 `description`(en 必填、zh 提供),选中后宿主会提示"请在该插件自己的设置中配置",配置入口仍是 Plugin Manager 详情页。
+> - **三个原生工具取代了 MCP 让位模式**:`useMcp` 配置与"MCP 引导面板"已删除;`tavily_extract` / `tavily_map` / `tavily_crawl` 由本插件直接调用 Tavily REST,不需要 `@deepseek-ai/dsh-mcp-client`。每个工具都带自己的对话卡片(见 [§ 三个原生工具](#三个原生工具--native-tools))。
+> - **Node 要求随 DSH 提升**:0.3.0 的 `engines.node` 是 `^24.22.3 || >=26.13.1`。
+>
+> **0.2.x 适配要点(历史,仍然有效):**
 >
 > DSH 0.2.0 重做了设置模型,本插件随之调整:
 >
@@ -34,7 +43,7 @@ DeepSeek Harness 自带的 `web_search` 工具默认走 DeepSeek 自己的搜索
 > - **浏览器端已移植到新插槽**:0.2.0 删掉了 `ctx.settingsScope` 与 `settings.plugin.item`,取而代之的是 **`ctx.configForms`**(按 profile 条目 id 取到的配置表单,`getSnapshot/subscribe/set/unset` 与旧 scope 同形)。0.2.0 ~ 0.2.1 时代本插件曾按官方 `dsh-client-ui-settings-web-search` 页面同款模式把卡片同时注册进 `settings.plugins.tab`(「设置 → 内置插件」页)与 `plugins.item`(Plugin Manager);**0.2.2 起只注册 `plugins.item`** —— Plugin Manager(标准模式可用)接管插件配置,内置 web-search 同伴包已被删除,旧设置区由只读 inventory 接管,第三方配置页按规范只属于 manager。注册仍只在宿主服务该条目时成立(`configForms.whileServed`);文案走 `ctx.locale` 的 en/zh 字典。
 > - **配置字段必须是 `.volatile()`**（官方 cookbook "live configuration forms"）：0.2.0 只把 **volatile** 字段投影成插件配置表单，普通字段被排除。本插件 `Config` 每个字段都写成 `z…default(x).volatile()` / `z.string().volatile()`，`apply` 里用 `readConfig(config)` 逐字段 `.get()` 读取 —— 表单提交后 loader 只**原地更新这些引用**并发 `loader/volatile-update`，**不会重跑 `apply`**。漏掉 `.volatile()` 的后果：该条目在设置里**没有表单** → `configForms.whileServed` 不成立 → 配置页标签根本不会注册（本插件踩过这个坑）。
 > - **配置页入口**：0.2.2 起配置页**只在 Plugin Manager** —— 「设置 → 插件」面板 → Tavily → 详情页**直接就是表单体**（无折叠头；标题/描述/summary 行由 manager 详情页与卡片自己的 summary 视图负责）。旧设置区（`settings.plugins.tab`）按规范不再由第三方注册，0.2.2 的该区由只读 inventory 接管 —— 0.2.0 ~ 0.2.1 时代它的入口曾是「设置 → 内置插件」。
-> - **兼容性由 `engines.dsh` 声明**(0.2.1-alpha.3 起它优先于 DSH peer 范围,单独决定装不装得上):本插件声明 `">=0.2.0-rc.2 <0.3.0-0"` —— 覆盖 0.2.0-rc.2 ~ 0.2.2-rc.5(均实测),拒绝 0.1.x 与未来的 0.3.0(含其预发布)。范围写法经过 DSH 校验器口径(`includePrerelease: true`)实测:普通 `<0.3.0` 会把 `0.3.0-rc.0` 也放进来,必须写 `<0.3.0-0`。
+> - **兼容性由 `engines.dsh` 声明**(0.2.1-alpha.3 起它优先于 DSH peer 范围,单独决定装不装得上):0.2 时代曾声明 `">=0.2.0-rc.2 <0.3.0-0"`;当前版本已改为 `^0.3.0-rc.2`(见上)。
 > - **插件市场 detail 页**(0.2.2 新标准):`locale/*.json` 的 `meta.detail` 指向 `docs/DETAIL.md`(英)/`docs/DETAIL.zh.md`(中),各含恰好一行图引用共享的 `docs/preview.svg`(640×300、无文字、浅深主题可读);`files` 已含 `docs`。功能与用法仍在 `meta.description`,不重复进详情文档。
 > - **0.1.5 ~ 0.1.x 的旧模型**(`installSection` + `settingsScope` 卡片 + `settings.yaml`)在下面标注「历史」的章节里仍保留说明,便于对照。
 
@@ -55,6 +64,7 @@ DeepSeek Harness 自带的 `web_search` 工具默认走 DeepSeek 自己的搜索
 - ✅ **完全外部插件**:`dsh.bundle.patch` 字段让 DSH 的 loader 识别本包,无需把插件塞进 DSH 单仓,也无需 PR。
 - ✅ **双面架构 (dual-face)**:`host` 半(`src/index.ts`)注册搜索 provider + 安装 settings 命名空间;`client` 半(`src/client/`)在浏览器加载后注入配置卡片。
 - ✅ **自带配置卡片**:配置页在 Plugin Manager(「设置 → 插件」→ Tavily → 详情页),0.2.2 起无折叠头、直接渲染表单体;保存后即时生效,无需重启。
+- ✅ **三个原生工具**:`tavily_extract`(批量提取 URL 正文)、`tavily_map`(站点 URL 清单)、`tavily_crawl`(从根 URL 爬取并提取),各自带专属对话卡片;不需要 MCP 服务器。
 - ✅ **三种 API Key 来源**(优先级递减):
   1. `cordis.patch.yml` 字面量
   2. 启动环境变量 `TAVILY_API_KEY`
@@ -430,7 +440,15 @@ API key 那一行的徽标是**三态**的,不是"配了/没配"两态:
 | `chunksPerSource` | number | `1` | 每个来源返回的内容块数(1–3,每块 ≤500 字符)。默认 `1` 让 snippet 更短更聚焦。卡片可写。 |
 | `snippetMaxChars` | number | `600` | 单个来源 snippet 的字符上限(含末尾省略号,最小 16)。这是唯一防止整页摘录污染模型上下文的闸门,上下文预算不同就调它。卡片可写。 |
 | `includeAnswer` | boolean | `false` | 让 Tavily 顺便返回一段自然语言 `answer`。**默认关**:那段 LLM 总结读起来像额外一条结果,易造成"8 条 vs 7 条"的混淆。要开启就在 `cordis.patch.yml` 写 `includeAnswer: true`。卡片未暴露。 |
-| `useMcp` | boolean | `false` | **MCP 让位模式**。开启后 `web_search` 不再执行 REST 搜索(不消耗配额),而是返回引导消息让模型改用 `mcp__tavily__tavily_search` 等工具——需先在 `cordis.patch.yml` 配置 `@deepseek-ai/dsh-mcp-client` + Tavily MCP 服务器(卡片开关会提供配置片段)。卡片可写(开关)。 |
+| `toolsEnabled` | boolean | `true` | 三个原生工具的总开关。关闭后模型看不到 `tavily_*` 工具,`web_search` 不受影响。卡片可写(开关)。 |
+| `extractDepth` | `'basic'`\|`'advanced'` | `'basic'` | `tavily_extract` 与 `tavily_crawl` 的提取深度。`advanced` 额外读取表格/嵌入内容,计双倍 credits。卡片可写(下拉)。 |
+| `extractFormat` | `'markdown'`\|`'text'` | `'markdown'` | 提取内容的格式。卡片可写(下拉)。 |
+| `timeoutSeconds` | number | `120` | 单次工具调用的本地墙钟预算(5–300 秒)。超时抛 `TAVILY_TIMEOUT`。卡片可写。 |
+| `contentMaxChars` | number | `20000` | extract / crawl 单页内容上限(≥1000 字符,含省略号);超出在结果里标 `truncated`。卡片可写。 |
+| `crawlLimit` | number | `20` | 单次 `tavily_crawl` 最多处理的页面数(1–100)。credits 按页消耗。卡片可写。 |
+| `crawlMaxDepth` | number | `2` | crawl / map 从种子 URL 向外跟随的层数(1–5)。卡片可写。 |
+| `crawlMaxBreadth` | number | `20` | crawl / map 每层最多跟随的链接数(1–500)。卡片可写。 |
+| `mapLimit` | number | `50` | 单次 `tavily_map` 最多处理的 URL 数(1–500)。卡片可写。 |
 
 ### 三种注入方式(从高到低优先级)
 
@@ -458,6 +476,22 @@ API key 那一行的徽标是**三态**的,不是"配了/没配"两态:
     chunksPerSource: 2                          # 1–3
     includeAnswer: false                         # 默认关;要自然语言总结改 true
 ```
+
+---
+
+## 三个原生工具 / Native tools
+
+除搜索 provider 之外,本插件通过 `ctx.tools` 注册三个工具(`defineTool`),模型可直接调用。每个工具都带一张对话卡片(标题、摘要、可展开的输出),卡片在 `tool.call.toolview` 插槽里按 wire 名注册。
+
+| 工具 | 作用 | 关键参数 | 计费 |
+|------|------|----------|------|
+| `tavily_extract` | 批量提取指定 URL 的正文(JS 重页面友好),逐条报告失败 | `urls`(1–20,必填)、`query`(相关片段重排)、`depth`、`format` | 每 5 个 URL 约 1 credit;`advanced` 加倍 |
+| `tavily_map` | 列出站点暴露的 URL(不取正文) | `url`(必填)、`instructions`、`maxDepth`、`limit` | 每 10 页约 1 credit;带 `instructions` 加倍 |
+| `tavily_crawl` | 从根 URL 爬取并提取页面 | `url`(必填)、`instructions`、`maxDepth`、`limit` | 每页计费,**默认页数预算 20**,建议先 `map` |
+
+**验证**:在 WebUI 里让模型执行例如"用 tavily_extract 提取 https://example.com 的正文",会话中应出现对应卡片;或直接看宿主日志与 `tool/call` 事件。三个工具都遵守 `exec.signal`(取消即中止)、只在本地校验参数,失败以带 `TAVILY_*` 稳定 code 的 `HarnessError` 返回。
+
+**配置项**:`toolsEnabled`(总开关)、`extractDepth`、`extractFormat`、`timeoutSeconds`、`contentMaxChars`、`crawlLimit`、`crawlMaxDepth`、`crawlMaxBreadth`、`mapLimit` —— 全部是 volatile 字段,卡片里改完对**下一次调用**生效,无需重启。
 
 ---
 
@@ -624,7 +658,7 @@ ctx.effect(() => ctx.configForms.whileServed([ENTRY_ID], () => {
 }), 'tavily: config page')
 ```
 
-`view: 'page'` 的面板**直接渲染表单体**(只读说明、KeyField、全部 FieldRow、McpPanel、footer),没有折叠头/展开步骤 —— 0.2.0 时代那个带 chevron 与"未保存"徽标的可折叠头部已随双槽入口一起删除。
+`view: 'page'` 的面板**直接渲染表单体**(只读说明、KeyField、全部 FieldRow、footer),没有折叠头/展开步骤 —— 0.2.0 时代那个带 chevron 与"未保存"徽标的可折叠头部已随双槽入口一起删除。
 
 `client.js` bundle 的构建特殊性:
 
@@ -860,7 +894,12 @@ dsh-tavily-search-plugin/
 ├── tsconfig.json            # 严格类型检查
 ├── src/
 │   ├── shared.ts            # ── 双半共享 ──
-│   │                         #   词汇表(searchDepth/topic/timeRange)、MCP 工具 id、让位文案
+│   │                         #   词汇表、工具 wire 名、上限与默认值(纯数据,双端打包)
+│   ├── tavily-client.ts      # 工具侧 HTTP 传输:带凭证解析、本地超时、重定向拒绝与 TAVILY_* 错误码
+│   ├── tools/
+│   │   ├── extract.ts        #   tavily_extract:body 构造 / 响应映射 / render / 卡片元数据
+│   │   ├── map.ts            #   tavily_map:同上
+│   │   └── crawl.ts          #   tavily_crawl:同上
 │   ├── index.ts             # ── HOST 半 ──
 │   │                         #   apply(ctx, config) → ctx.web.registerSearchProvider(...)
 │   │                         #              + validateSection(config) + registerSearchProvider(...)
@@ -869,6 +908,8 @@ dsh-tavily-search-plugin/
 │       ├── config-card.ts   #   视图:渲染卡片、转发事件(不含模型逻辑;文案一律 t(key) 取词)
 │       ├── card-model.ts    #   模型:字段表(只存文案 key)、草稿规则、staged 写入器(无 React,可被测试驱动)
 │       ├── locales.ts       #   字典:en/zh 扁平 key → 文案,经 ctx.locale 注册
+│       ├── tool-views.ts    #   三个工具的对话卡片(tool.call.toolview 按 wire 名注册)
+│       ├── translate.ts     #   ctx.locale 绑定 + {name} 插值兜底(配置页与工具卡共用)
 │       ├── types.ts         #   ctx.slots / ctx.configForms / ctx.locale / ctx.remote 最小类型面
 │       └── styles.ts        #   一次性 CSS 注入(按模块 id 认领标签 + DOM 守卫)
 ├── scripts/
@@ -924,26 +965,29 @@ pnpm test          # 构建 + 无宿主冒烟测试 + 视图层渲染回归(纯�
 TAVILY_API_KEY=tvly-... node scripts/smoke-test.mjs --live   # 额外打一次真实请求(消耗 1 credit)
 ```
 
-冒烟测试直接 import 构建产物(`lib/index.js` + `lib/card-model.js`),钉住这些不变式:
+冒烟测试直接 import 构建产物(`lib/index.js` + `lib/card-model.js`),钉住这些不变式(共 **415 条断言**,`--live` 时为 420 条):
 
 - **宿主半**:schema 默认值与约束、section→provider 投影、请求体规则(结果数封顶 / `timeRange`
   优先于 `days` / 空域名列表不发)、响应归一化(无 URL 的结果丢弃 / snippet 按 `snippetMaxChars`
-  截断 / `answer` 加标签)、`validateSection` 的写入期拒绝、MCP 让位模式(可用性恒真、`search`
-  不联网只回引导文案)。
+  截断 / `answer` 加标签)、`validateSection` 的写入期拒绝;以及三个原生工具的 body 构造、响应
+  映射与截断、参数校验(`ToolArgsError`)、`render` 只产出一个 text block、`presentationMeta`
+  可 JSON 序列化、schema 经 `projectToolSchema` 的模型可见投影。
 - **卡片模型**:字段表与宿主 schema/词汇表一致、草稿校验与强转、以及用 stub 服务驱动的写入器 ——
   含「凭证域必须用位置参数调用 `remote.credentials`」「非法草稿整批拒绝(设置与凭证都不写)」
   「宿主接受但未落盘要判失败」「保存期间的新编辑不被吞掉」「并发保存只跑一次」「dispose 释放
   scope 与 remote 订阅」这些回归用例,以及凭证三态 —— 「未应答/问不到 → `unknown`,不冒充
   '未配置'」「reject 与 `ok: false` 都保留上次已知值」「应答省略 `source` 要清掉旧层」
   「同值应答不重复 publish」「写入被拒不改动读取状态」。
-- **卡片视图**（`scripts/client-render-test.mjs`,82 条断言）:用 stub React + stub cordis 服务在 Node 里渲染
-  `lib/client.js` —— 含「0.2.2 单槽注册:只注册 `plugins.item`,`settings.plugins.tab` 零注册」「label
-  thunk 经 locale 解析为中文标题」「owner 的 `form` prop 不能顶掉注入的控制器(`card`)」「`view:
-  'summary'` 渲染成功」「`view: 'page'` 直接渲染表单体:树里没有 `.dstav-header`/`aria-expanded`/chevron」
-  「`t()` 全链路出中文」「`navigator.clipboard` 缺失时复制进失败态且重进 guide 复位」
-  「根元素不是 `li`」「`label`/`aria-describedby` 程序化关联且双卡片 id 不撞」这些回归用例,
-  以及「未应答时徽标/summary 说'状态未知'而非'未配置'」「已知只读 → 重读失败要撤下只读解释并
-  解除禁用」「只读解释写明来源层并接进 `aria-describedby`(en/zh 都走 locale)」。
+- **卡片视图**（`scripts/client-render-test.mjs`,**190 条断言**）:用 stub React + stub cordis 服务在 Node 里渲染
+  `lib/client.js` —— 配置面含「单槽注册:只注册 `plugins.item`,`settings.plugins.tab` 零注册」
+  「label thunk 经 locale 解析」「owner 的 `form` prop 不能顶掉注入的控制器(`card`)」「`view: 'page'`
+  直接渲染表单体(无 `.dstav-header`/`aria-expanded`/chevron)」「21 个字段的 label↔控件配对」
+  「新工具字段的下拉选项/上下限与宿主 schema 一致」「未应答时徽标/summary 说'状态未知'而非'未配置'」
+  「只读解释写明来源层并接进 `aria-describedby`(en/zh 都走 locale)」;**工具卡**含「三份 keyed
+  注册的 key 就是三个 wire 名」「preparing / start / result 三阶段文案与 `aria-expanded`」「点击展开
+  渲染 `.dstav-tool-body`」「`meta` 计数(extract 成功/失败、map 链接数、crawl 页数+truncated)」
+  「`isError` + code → 失败徽标」「无 `useDisclosure` 时回退本地 state」「en 无中文泄漏」,
+  以及 `summarize`/`detailsText` 的阶段回退、meta 缺失/错类型、6000 字符截断等纯函数探针。
 
 纯逻辑都以具名导出留出了边界:加断言既不需要起 DSH,也不需要浏览器;视图层断言只需要构建产物。
 
@@ -1022,7 +1066,8 @@ pnpm add --save github:<your-org>/dsh-tavily-search-plugin
 | 0.1.x(至 0.1.5-rc.2) | ✅ | 设置走 `installSection` + `settingsScope` 卡片,`~/.dsh/settings.yaml` 承载用户层 |
 | **≥ 0.2.0-rc.2** | ✅ host + client | 设置模型重做:表单由 DSH 从 `Config` schema 自动派生(不再有 `installSection`),用户层迁到 profile patch 文档;卡片已移植到 `ctx.configForms` + Plugin Manager 的 `plugins.item` 插槽 |
 | 0.2.1 ~ 0.2.2 | ✅ | 兼容性改读 `engines.dsh`(本插件已声明 `>=0.2.0-rc.2 <0.3.0-0`);**0.2.2 起只注册 `plugins.item`**(Plugin Manager 接管插件配置,旧设置区 `settings.plugins.tab` 由只读 inventory 接管、不再由第三方注册,内置 web-search 同伴包已删除);`configForms`、`plugins.item` 与凭证域接口在 0.2.2-rc.5 下逐一核对无漂移,启动零告警 |
-| Node ≥ 24.9 | ✅ | DSH 0.2.1-rc.2 起要求 Node.js 24.9+,不再支持 Node 22 |
+| **0.3.0-rc.2** | ✅ host + client | `engines.dsh` 改为 `^0.3.0-rc.2`;provider 增加 `title`/`description` 以进入「网页搜索与获取」下拉;新增三个原生工具与对话卡片,删除 MCP 让位模式;类型检查、构建、测试与启动均对 0.3.0-rc.2 实测 |
+| Node ≥ 24.22.3 | ✅ | DSH 0.3.0 的 `engines.node` 为 `^24.22.3 \|\| >=26.13.1` |
 | Node 18 | ❌ | DSH 已不支持 |
 | Tavily API v1 | ✅ | 本插件用 `/search` endpoint,标准 v1 协议 |
 | 自托管 Tavily 兼容服务 | ✅ | 改 `baseURL` 即可 |
@@ -1036,7 +1081,8 @@ pnpm add --save github:<your-org>/dsh-tavily-search-plugin
 | Windows 11 | 20.x | 9.x | 0.1.0-rc.10 |
 | Ubuntu 24.04 | 24.x | 11.x | **0.1.1-rc.2**(本次安装实测) |
 | Ubuntu 24.04 | 24.x | 11.x | **0.2.0-rc.2**(host 半适配实测:与其他插件一起零告警激活) |
-| Ubuntu 24.04 | 24.x | 11.x | **0.2.2-rc.5**(本行更新时实测:零告警,类型检查对 0.2.2 API 面零错误) |
+| Ubuntu 24.04 | 24.x | 11.x | **0.2.2-rc.5**(0.2.2 适配时实测:零告警,类型检查对 0.2.2 API 面零错误) |
+| Ubuntu 24.04 | 24.x | 11.x | **0.3.0-rc.2**(本轮实测:零告警、类型零错误、三个工具注册成功) |
 
 ---
 

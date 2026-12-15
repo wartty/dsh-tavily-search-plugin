@@ -244,6 +244,47 @@ const CARD_CSS = `
   margin: 0;
   font-size: 11px; line-height: 1.5;
 }
+/* ---- Conversation cards for tavily_extract / tavily_map / tavily_crawl ---- */
+.dstav-tool {
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-layer-3);
+  margin: 4px 0;
+  overflow: hidden;
+}
+.dstav-tool-head {
+  width: 100%; appearance: none; border: 0; background: none; font: inherit;
+  color: inherit; text-align: left;
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 10px;
+}
+.dstav-tool-head:not(:disabled) { cursor: pointer; }
+.dstav-tool-head:not(:disabled):hover { background: var(--dsw-alias-bg-layer-2); }
+.dstav-tool-icon { color: var(--dsw-alias-label-secondary); flex-shrink: 0; }
+.dstav-tool-title { color: var(--dsw-alias-label-primary); font-size: 12px; font-weight: 500; white-space: nowrap; }
+.dstav-tool-summary {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px; min-width: 0; flex: 1;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.dstav-tool-chevron {
+  color: var(--dsw-alias-label-tertiary);
+  flex-shrink: 0; transition: transform .16s;
+}
+.dstav-tool-chevron-open { transform: rotate(180deg); }
+.dstav-tool-body {
+  border-top: 1px solid var(--dsw-alias-border-l2);
+  padding: 8px 10px 10px;
+}
+.dstav-tool-text {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px; line-height: 1.5;
+  white-space: pre-wrap; word-break: break-word;
+  max-height: 320px; overflow: auto;
+}
+
 `
 
 /**

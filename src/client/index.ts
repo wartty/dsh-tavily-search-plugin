@@ -21,6 +21,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { TAVILY_SETTINGS_NAMESPACE } from '../shared.ts'
 import { registerConfigCard } from './config-card.ts'
+import { registerToolViews } from './tool-views.ts'
 import { en, zh } from './locales.ts'
 import { injectStyles } from './styles.ts'
 
@@ -33,7 +34,7 @@ import { injectStyles } from './styles.ts'
  */
 export const inject = ['slots', 'locale', 'configForms', 'remote', 'remote.credentials']
 
-/** Register the dictionaries, mount the stylesheet once, register the config item. */
+/** Register the dictionaries, mount the stylesheet once, register the page and the tool cards. */
 export function apply(ctx: Context): void {
   // Both tables land in ONE call so a language can never be half-installed, and
   // the effect's disposer removes exactly this call's entries — an HMR reload
@@ -45,5 +46,9 @@ export function apply(ctx: Context): void {
     'tavily: dictionaries',
   )
   injectStyles()
+  // Tool cards are registered independently of the settings surface: a profile
+  // that mounts this bundle without `configForms` still gets conversation cards,
+  // and a disabled config page must not take them down with it.
+  registerToolViews(ctx)
   registerConfigCard(ctx)
 }

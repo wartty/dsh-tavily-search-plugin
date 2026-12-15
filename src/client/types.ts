@@ -138,13 +138,16 @@ export interface LocaleLike {
  * One slot-register call's minimal option set (subset of `dsh-client-ui-slots`).
  *
  * `plugins.item` is a LIST slot: an entry is addressed by `id`, may carry an
- * `order` and a `label`, and its `inject` face hands the component its props.
+ * `order` and a `label`. `tool.call.toolview` is KEYED: an entry is addressed by
+ * `key` (the wire tool name) and owns one conversation card.
  */
 export interface SlotOptions {
-  /** Target slot name, e.g. `'settings.plugins.tab'` or `'plugins.item'`. */
+  /** Target slot name, e.g. `'plugins.item'` or `'tool.call.toolview'`. */
   name: string
   /** List entry id — the plugin row this item configures. */
-  id: string
+  id?: string
+  /** Keyed-slot key — for `tool.call.toolview`, the wire tool name. */
+  key?: string
   /** Render order within the list (smaller = earlier). */
   order?: number
   /** Display label, resolved by the slot owner; a thunk follows the active locale. */
@@ -172,6 +175,72 @@ export interface SlotsLike {
   inject(name: string, register: () => unknown): (() => void) | undefined
   /** Contribute one entry to an already-declared slot. */
   register(options: SlotOptions, component: unknown): unknown
+}
+
+/** One model-visible content block a tool result rendered (the text subset). */
+export interface ToolContentBlockLike {
+  readonly type: string
+  readonly text?: string
+}
+
+/**
+ * Lazy argument reader over one tool call (`PartialArguments` in the Chat
+ * layer). Every reader is total: an absent or differently typed field answers
+ * `undefined`, never throws.
+ */
+export interface ToolArgsLike {
+  /** Read a string field (a streaming prefix while the call is still arriving). */
+  text(key: string): string | undefined
+  /** Read a completed non-string field, e.g. an array. */
+  value(key: string): unknown
+  /** Whether a top-level field has appeared. */
+  has(key: string): boolean
+}
+
+/**
+ * The block a conversation card receives for its call, reduced to this plugin's
+ * needs: the stage-independent head plus the result-only fields.
+ */
+export interface ToolViewBlockLike {
+  /** Wire tool name. */
+  readonly name: string
+  /** Argument reader, valid at every stage. */
+  readonly args: ToolArgsLike
+  /** Settled result content (absent before the result). */
+  readonly content?: readonly ToolContentBlockLike[]
+  /** Whether the settled call failed. */
+  readonly isError?: boolean
+  /** Stable failure identity when the call failed. */
+  readonly error?: { readonly name?: string; readonly code?: string; readonly reason?: string }
+  /** Replayable presentation metadata this plugin's tool declared. */
+  readonly meta?: unknown
+  /** Complete argument text (present once dispatched). */
+  readonly argsRaw?: string
+}
+
+/** Disclosure state the Chat layer owns, so cards reset with their Turn. */
+export interface DisclosureLike {
+  readonly expanded: boolean
+  setExpanded(open: boolean): void
+  toggle(): void
+}
+
+/**
+ * Props the Chat layer hands every atomic tool view, plus the two this plugin's
+ * inject face adds (`t` and `kind`). Owner props win the merge, which is why
+ * neither added name may collide with the stage names.
+ */
+export interface ToolViewProps {
+  readonly phase: 'preparing' | 'start' | 'result'
+  readonly block: ToolViewBlockLike
+  readonly toolName: string
+  readonly callId: string
+  /** Stable disclosure hook; each invocation owns its own open state. */
+  readonly useDisclosure: () => DisclosureLike
+  /** Namespace-bound translate, supplied by this plugin's inject face. */
+  t?: TranslateLike
+  /** Which of this plugin's tools the card is for, supplied by the inject face. */
+  kind?: 'extract' | 'map' | 'crawl'
 }
 
 // cordis's Context has no `slots`, `configForms` or `locale` members of its own —

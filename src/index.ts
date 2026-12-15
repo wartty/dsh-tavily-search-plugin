@@ -25,24 +25,88 @@ import type { WebSearchProvider, WebSearchRequest, WebSearchResult, WebSearchSou
 import z from '@deepseek-ai/schemastery'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
-import packageJson from '../package.json' with { type: 'json' }
-import { mcpHandoffText, TAVILY_PROVIDER_ID } from './shared.ts'
+import { TAVILY_PROVIDER_ID } from './shared.ts'
 import { TAVILY_API_KEY_ENV, TAVILY_SEARCH_DEPTHS, TAVILY_SETTINGS_NAMESPACE } from './shared.ts'
-import { TAVILY_TOPICS, TAVILY_TIME_RANGES } from './shared.ts'
-import type { TavilySearchDepth, TavilyTimeRange, TavilyTopic } from './shared.ts'
+import { TAVILY_EXTRACT_DEPTHS, TAVILY_EXTRACT_FORMATS, TAVILY_TOPICS, TAVILY_TIME_RANGES } from './shared.ts'
+import {
+  TAVILY_DEFAULT_CRAWL_LIMIT,
+  TAVILY_DEFAULT_CRAWL_MAX_BREADTH,
+  TAVILY_DEFAULT_CRAWL_MAX_DEPTH,
+  TAVILY_DEFAULT_EXTRACT_DEPTH,
+  TAVILY_DEFAULT_EXTRACT_FORMAT,
+  TAVILY_DEFAULT_MAP_LIMIT,
+  TAVILY_DEFAULT_TOOL_CONTENT_MAX_CHARS,
+  TAVILY_DEFAULT_TOOL_TIMEOUT_SECONDS,
+  TAVILY_MAX_BREADTH,
+  TAVILY_MAX_CRAWL_LIMIT,
+  TAVILY_MAX_DEPTH,
+  TAVILY_MAX_MAP_LIMIT,
+} from './shared.ts'
+import type {
+  TavilyExtractDepth,
+  TavilyExtractFormat,
+  TavilySearchDepth,
+  TavilyTimeRange,
+  TavilyTopic,
+} from './shared.ts'
+import { USER_AGENT, createToolRuntime } from './tavily-client.ts'
+import type { TavilyToolSettings } from './tavily-client.ts'
+import { defineExtractTool } from './tools/extract.ts'
+import { defineMapTool } from './tools/map.ts'
+import { defineCrawlTool } from './tools/crawl.ts'
 
 /** Cordis plugin name used by loader diagnostics and the settings namespace. */
 export const name = 'web-search-tavily'
 
-/** The web seam this provider registers into. */
-export const inject = ['web']
+/**
+ * The two services this plugin needs: the web seam it registers its search
+ * provider into, and the tool registry it declares its native tools in.
+ */
+export const inject = ['web', 'tools']
 
 // The vocabulary lives in `./shared.ts` so the browser half renders exactly the
 // values this half validates; re-exported here because the package root is where
 // the README and consumers read it from.
-export { mcpHandoffText, TAVILY_API_KEY_ENV, TAVILY_MCP_TOOLS, TAVILY_PROVIDER_ID } from './shared.ts'
+export { TAVILY_API_KEY_ENV, TAVILY_PROVIDER_ID, TAVILY_TOOL_NAMES } from './shared.ts'
 export { TAVILY_SEARCH_DEPTHS, TAVILY_SETTINGS_NAMESPACE, TAVILY_TOPICS, TAVILY_TIME_RANGES } from './shared.ts'
-export type { TavilyMcpTool, TavilySearchDepth, TavilyTimeRange, TavilyTopic } from './shared.ts'
+export { TAVILY_EXTRACT_DEPTHS, TAVILY_EXTRACT_FORMATS } from './shared.ts'
+export type {
+  TavilyExtractDepth,
+  TavilyExtractFormat,
+  TavilySearchDepth,
+  TavilyTimeRange,
+  TavilyToolName,
+  TavilyTopic,
+} from './shared.ts'
+// The tool modules are built into this entry, so their pure helpers are
+// re-exported for the smoke test (bodies, response mapping, rendering) exactly
+// like the search helpers below.
+export {
+  assertExtractArgs,
+  buildExtractBody,
+  extractPresentationMeta,
+  renderExtract,
+  toExtractValue,
+} from './tools/extract.ts'
+export {
+  assertMapArgs,
+  buildMapBody,
+  mapPresentationMeta,
+  renderMap,
+  toMapValue,
+} from './tools/map.ts'
+export {
+  assertCrawlArgs,
+  buildCrawlBody,
+  crawlPresentationMeta,
+  renderCrawl,
+  toCrawlValue,
+} from './tools/crawl.ts'
+export { assertToolsEnabled, capContent, createToolRuntime, TavilyToolError, USER_AGENT } from './tavily-client.ts'
+export type { TavilyToolErrorCode, TavilyToolRuntime, TavilyToolRuntimeDeps, TavilyToolSettings } from './tavily-client.ts'
+export { defineCrawlTool } from './tools/crawl.ts'
+export { defineExtractTool } from './tools/extract.ts'
+export { defineMapTool } from './tools/map.ts'
 
 /**
  * Default Tavily search endpoint. `/search` is appended to it, so a deployment
@@ -96,9 +160,6 @@ export const TAVILY_DEFAULT_SNIPPET_MAX_CHARS = 600
 /** Maximum `maxResults` Tavily accepts (search API hard ceiling, not a policy). */
 const TAVILY_MAX_RESULTS_CEILING = 20
 
-/** Attribution header sent on every request (version derived from the manifest). */
-const USER_AGENT = `deepseek-harness-tavily/${packageJson.version}`
-
 /** `YYYY-MM-DD` shape for Tavily's `start_date` / `end_date`. */
 const YYYY_MM_DD = /^\d{4}-\d{2}-\d{2}$/
 
@@ -125,9 +186,15 @@ const YYYY_MM_DD = /^\d{4}-\d{2}-\d{2}$/
  * @property {string[]} [excludeDomains] Domains to exclude from results.
  * @property {number} [chunksPerSource] Content chunks per source (1–3); default `1`.
  * @property {number} [snippetMaxChars] Cap on one source's rendered snippet; default `600`.
- * @property {boolean} [useMcp] MCP hand-off mode; default `false`. When `true`,
- *   `web_search` points the model at the `mcp__tavily__*` tools instead of
- *   searching, so no REST credits are spent.
+ * @property {boolean} [toolsEnabled] Master switch for the native extraction tools; default `true`.
+ * @property {'basic'|'advanced'} [extractDepth] Extraction depth for extract and crawl; default `'basic'`.
+ * @property {'markdown'|'text'} [extractFormat] Extracted-content format; default `'markdown'`.
+ * @property {number} [timeoutSeconds] Wall-clock budget for one tool call (5–300); default `120`.
+ * @property {number} [contentMaxChars] Per-page content cap for extract and crawl; default `20000`.
+ * @property {number} [crawlLimit] Pages a crawl may process (1–100); default `20`.
+ * @property {number} [crawlMaxDepth] Crawl and map depth (1–5); default `2`.
+ * @property {number} [crawlMaxBreadth] Crawl and map breadth (1–500); default `20`.
+ * @property {number} [mapLimit] URLs a map may process (1–500); default `50`.
  */
 export interface Config {
   apiKey: Volatile<string | undefined>
@@ -145,7 +212,15 @@ export interface Config {
   excludeDomains: Volatile<string[]>
   chunksPerSource: Volatile<number>
   snippetMaxChars: Volatile<number>
-  useMcp: Volatile<boolean>
+  toolsEnabled: Volatile<boolean>
+  extractDepth: Volatile<TavilyExtractDepth>
+  extractFormat: Volatile<TavilyExtractFormat>
+  timeoutSeconds: Volatile<number>
+  contentMaxChars: Volatile<number>
+  crawlLimit: Volatile<number>
+  crawlMaxDepth: Volatile<number>
+  crawlMaxBreadth: Volatile<number>
+  mapLimit: Volatile<number>
 }
 
 /**
@@ -168,7 +243,15 @@ export interface PlainConfig {
   excludeDomains?: readonly string[]
   chunksPerSource?: number
   snippetMaxChars?: number
-  useMcp?: boolean
+  toolsEnabled?: boolean
+  extractDepth?: TavilyExtractDepth
+  extractFormat?: TavilyExtractFormat
+  timeoutSeconds?: number
+  contentMaxChars?: number
+  crawlLimit?: number
+  crawlMaxDepth?: number
+  crawlMaxBreadth?: number
+  mapLimit?: number
 }
 
 /**
@@ -199,7 +282,15 @@ export const Config = z.object({
   excludeDomains: z.array(z.string()).default([]).volatile(),
   chunksPerSource: z.number().step(1).min(1).max(3).default(TAVILY_DEFAULT_CHUNKS_PER_SOURCE).volatile(),
   snippetMaxChars: z.number().step(1).min(16).default(TAVILY_DEFAULT_SNIPPET_MAX_CHARS).volatile(),
-  useMcp: z.boolean().default(false).volatile(),
+  toolsEnabled: z.boolean().default(true).volatile(),
+  extractDepth: z.union([...TAVILY_EXTRACT_DEPTHS]).default(TAVILY_DEFAULT_EXTRACT_DEPTH).volatile(),
+  extractFormat: z.union([...TAVILY_EXTRACT_FORMATS]).default(TAVILY_DEFAULT_EXTRACT_FORMAT).volatile(),
+  timeoutSeconds: z.number().step(1).min(5).max(300).default(TAVILY_DEFAULT_TOOL_TIMEOUT_SECONDS).volatile(),
+  contentMaxChars: z.number().step(1).min(1000).default(TAVILY_DEFAULT_TOOL_CONTENT_MAX_CHARS).volatile(),
+  crawlLimit: z.number().step(1).min(1).max(TAVILY_MAX_CRAWL_LIMIT).default(TAVILY_DEFAULT_CRAWL_LIMIT).volatile(),
+  crawlMaxDepth: z.number().step(1).min(1).max(TAVILY_MAX_DEPTH).default(TAVILY_DEFAULT_CRAWL_MAX_DEPTH).volatile(),
+  crawlMaxBreadth: z.number().step(1).min(1).max(TAVILY_MAX_BREADTH).default(TAVILY_DEFAULT_CRAWL_MAX_BREADTH).volatile(),
+  mapLimit: z.number().step(1).min(1).max(TAVILY_MAX_MAP_LIMIT).default(TAVILY_DEFAULT_MAP_LIMIT).volatile(),
 })
 
 /**
@@ -229,7 +320,15 @@ export function readConfig(config: Config): PlainConfig {
     excludeDomains: config.excludeDomains.get(),
     chunksPerSource: config.chunksPerSource.get(),
     snippetMaxChars: config.snippetMaxChars.get(),
-    useMcp: config.useMcp.get(),
+    toolsEnabled: config.toolsEnabled.get(),
+    extractDepth: config.extractDepth.get(),
+    extractFormat: config.extractFormat.get(),
+    timeoutSeconds: config.timeoutSeconds.get(),
+    contentMaxChars: config.contentMaxChars.get(),
+    crawlLimit: config.crawlLimit.get(),
+    crawlMaxDepth: config.crawlMaxDepth.get(),
+    crawlMaxBreadth: config.crawlMaxBreadth.get(),
+    mapLimit: config.mapLimit.get(),
   }
 }
 
@@ -242,7 +341,10 @@ export function readConfig(config: Config): PlainConfig {
  * provider never re-checks for missing configuration.
  */
 export interface TavilySearchProviderOptions
-  extends Required<Omit<PlainConfig, 'apiKey' | 'timeRange' | 'startDate' | 'endDate'>> {
+  extends Required<Omit<PlainConfig,
+    | 'apiKey' | 'timeRange' | 'startDate' | 'endDate'
+    | 'toolsEnabled' | 'extractDepth' | 'extractFormat' | 'timeoutSeconds'
+    | 'contentMaxChars' | 'crawlLimit' | 'crawlMaxDepth' | 'crawlMaxBreadth' | 'mapLimit'>> {
   /** Literal key from the section, when one was configured. */
   apiKey?: string
   timeRange?: TavilyTimeRange
@@ -276,7 +378,6 @@ export function toProviderOptions(config: PlainConfig): TavilySearchProviderOpti
     excludeDomains: config.excludeDomains ?? [],
     chunksPerSource: config.chunksPerSource ?? TAVILY_DEFAULT_CHUNKS_PER_SOURCE,
     snippetMaxChars: config.snippetMaxChars ?? TAVILY_DEFAULT_SNIPPET_MAX_CHARS,
-    useMcp: config.useMcp ?? false,
   }
 }
 
@@ -459,6 +560,24 @@ export function toProviderError(error: unknown, context: string): WebError {
 export class TavilySearchProvider implements WebSearchProvider {
   readonly id = TAVILY_PROVIDER_ID
 
+  /**
+   * Display name the provider picker shows. The seam lists every registered
+   * provider by `id`, optional `title`, and optional localized `description`
+   * (`docs/subsystems/web.md`), and falls back to the raw id when a provider
+   * declares neither — which is why both are stated here.
+   */
+  readonly title = 'Tavily'
+
+  /**
+   * What the picker explains under this provider once selected: what it is good
+   * for, and what it costs. Translations are keyed by lowercase language id with
+   * a required English entry.
+   */
+  readonly description = {
+    en: 'Searches the live web through the Tavily API. Uses Tavily credits (1,000 free per month); returns source URLs and snippets.',
+    zh: '通过 Tavily API 搜索实时网页。消耗 Tavily credits(每月 1000 免费);返回来源链接与摘要。',
+  }
+
   private readonly options: () => TavilySearchProviderOptions
 
   /**
@@ -474,10 +593,6 @@ export class TavilySearchProvider implements WebSearchProvider {
 
   available(): boolean {
     const options = this.options()
-    // MCP hand-off mode never performs a REST search, so the key and endpoint
-    // preconditions are irrelevant — staying available keeps `web_search`
-    // answering with the pointer message instead of a provider error.
-    if (options.useMcp) return true
     // A key may come from the environment/credential resolver rather than a
     // literal, so a present resolver is enough — exactly as the in-box DeepSeek
     // provider judges availability. This check stays local: no network calls.
@@ -490,10 +605,6 @@ export class TavilySearchProvider implements WebSearchProvider {
     // One snapshot for the whole operation, so a settings write landing mid-call
     // cannot mix the key of one section with the endpoint of another.
     const options = this.options()
-    if (options.useMcp) {
-      return { content: mcpHandoffText(), sources: [], truncated: false }
-    }
-
     const apiKey = options.apiKey ?? await options.resolveApiKey?.()
     if (apiKey === undefined || apiKey.length === 0) {
       throw new WebError('Tavily API key is not configured', 'WEB_PROVIDER_ERROR')
@@ -565,19 +676,54 @@ async function readErrorMessage(response: Response): Promise<string> {
   }
 }
 
-/** Register the Tavily search provider. */
+/**
+ * Project the config into what one tool call reads, with every default restated
+ * so the projection is total even for a partial section.
+ * @param config - the currently authoritative section.
+ * @returns the tool-call settings snapshot.
+ */
+export function toToolSettings(config: PlainConfig): TavilyToolSettings {
+  return {
+    baseURL: config.baseURL ?? TAVILY_DEFAULT_BASE_URL,
+    ...config.apiKey !== undefined && config.apiKey.length > 0 ? { apiKey: config.apiKey } : {},
+    apiKeyEnv: config.apiKeyEnv ?? TAVILY_API_KEY_ENV,
+    toolsEnabled: config.toolsEnabled ?? true,
+    extractDepth: config.extractDepth ?? TAVILY_DEFAULT_EXTRACT_DEPTH,
+    extractFormat: config.extractFormat ?? TAVILY_DEFAULT_EXTRACT_FORMAT,
+    timeoutSeconds: config.timeoutSeconds ?? TAVILY_DEFAULT_TOOL_TIMEOUT_SECONDS,
+    contentMaxChars: config.contentMaxChars ?? TAVILY_DEFAULT_TOOL_CONTENT_MAX_CHARS,
+    crawlLimit: config.crawlLimit ?? TAVILY_DEFAULT_CRAWL_LIMIT,
+    crawlMaxDepth: config.crawlMaxDepth ?? TAVILY_DEFAULT_CRAWL_MAX_DEPTH,
+    crawlMaxBreadth: config.crawlMaxBreadth ?? TAVILY_DEFAULT_CRAWL_MAX_BREADTH,
+    mapLimit: config.mapLimit ?? TAVILY_DEFAULT_MAP_LIMIT,
+  }
+}
+
+/**
+ * Register the Tavily search provider and this plugin's native tools.
+ *
+ * Both faces read the same volatile config, so a settings edit applies to the
+ * next search and the next tool call without a restart; constraints the schema
+ * cannot express are checked at activation, so a bad composition refuses loudly
+ * instead of surfacing later as a puzzling failure.
+ */
 export function apply(ctx: Context, config: Config): void {
-  // DSH 0.2.0 keeps a plugin's live values in the Volatile references its schema
-  // declares (`.volatile()`), and a form edit rewrites those references IN PLACE
-  // — the loader emits `loader/volatile-update` rather than re-running `apply`.
-  // The provider therefore reads them through `readConfig()` at the start of every
-  // search, which is exactly what makes an edit take effect without a restart.
-  // Constraints the schema cannot express are checked at activation, so a bad
-  // composition refuses loudly instead of surfacing later as a puzzling search.
   validateSection(readConfig(config))
   ctx.web.registerSearchProvider(
     new TavilySearchProvider(() => resolveOptions(ctx, readConfig(config))),
   )
+
+  // The tool registry is mounted by `dsh-base`; `inject: ['tools']` keeps this
+  // registration pending until it exists. Each definition reads the config at
+  // call entry, so `toolsEnabled: false` takes effect on the next call.
+  const settings = (): TavilyToolSettings => toToolSettings(readConfig(config))
+  const runtime = createToolRuntime({
+    settings,
+    apiKey: () => credentialResolver(ctx, settings().apiKeyEnv)(),
+  })
+  ctx.tools.register(defineExtractTool(runtime))
+  ctx.tools.register(defineMapTool(runtime))
+  ctx.tools.register(defineCrawlTool(runtime))
 }
 
 /**

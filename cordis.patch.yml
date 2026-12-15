@@ -30,7 +30,15 @@
 #   includeDomains:  domain list — restrict results INTO (max 300)
 #   excludeDomains:  domain list — exclude from results (max 150)
 #   chunksPerSource: integer 1-3 (default 1; short focused snippets)
-#   useMcp:          true | false (default false; web_search hands off to mcp__tavily__* tools)
+#   toolsEnabled:    true | false (default true; offer tavily_extract / tavily_map / tavily_crawl)
+#   extractDepth:    "basic" | "advanced" (default basic; applies to extract and crawl)
+#   extractFormat:   "markdown" | "text" (default markdown)
+#   timeoutSeconds:  5-300 (default 120; wall-clock budget per tool call)
+#   contentMaxChars: >=1000 (default 20000; per-page cap for extract and crawl)
+#   crawlLimit:      1-100 (default 20; pages one crawl may process)
+#   crawlMaxDepth:   1-5 (default 2; crawl and map depth)
+#   crawlMaxBreadth: 1-500 (default 20; links followed per level)
+#   mapLimit:        1-500 (default 50; URLs one map may process)
 
 - insert:
     - id: web-search-tavily

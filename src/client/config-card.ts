@@ -27,10 +27,11 @@
 
 import React from 'react'
 import type { Context } from '@deepseek-ai/cordis'
-import { TAVILY_MCP_TOOLS, TAVILY_SETTINGS_NAMESPACE } from '../shared.ts'
+import { TAVILY_SETTINGS_NAMESPACE } from '../shared.ts'
 import { booleanText, CardForm, FIELDS } from './card-model.ts'
 import type { CardShell, CopyKey, FieldSpec } from './card-model.ts'
 import type { ConfigFormsLike, RemoteLike, TranslateLike } from './types.ts'
+import { bindTranslate } from './translate.ts'
 
 /**
  * Register the Tavily config page with the Plugin Manager.
@@ -104,39 +105,6 @@ export function registerConfigCard(ctx: Context): void {
   )), 'tavily: config page')
 }
 
-// ---- Locale seam ----
-
-/**
- * Substitute `{name}` placeholders in one template.
- *
- * The Client locale runtime already interpolates the params of `t(key, params)`,
- * so on a real host this runs as a no-op; it exists because the second argument
- * is the one part of the `t` seat no runtime check covers, and a raw `{tool}`
- * reaching the card would be a visible defect. Substituting again is safe: our
- * params are constants (namespace, credential ref, tool ids), never text that
- * could itself contain braces.
- * @param text - dictionary template, already interpolated or still raw.
- * @param params - placeholder values; absent means nothing to substitute.
- * @returns the text with every KNOWN placeholder replaced.
- */
-function interpolate(text: string, params?: Record<string, unknown>): string {
-  if (params === undefined) return text
-  return text.replace(/\{(\w+)\}/g, (placeholder, name: string) => (
-    Object.hasOwn(params, name) ? String(params[name]) : placeholder
-  ))
-}
-
-/**
- * Bind this plugin's namespace to a translate function, keeping the `{name}`
- * fallback at the same seam so every call site just calls `t(key, params)`.
- * @param ctx - the browser plugin context (a `locale` provider is injected).
- * @returns the namespace-bound translate function.
- */
-function bindTranslate(ctx: Context): TranslateLike {
-  const bound = ctx.locale.bind(TAVILY_SETTINGS_NAMESPACE)
-  return (key, params) => interpolate(bound(key, params), params)
-}
-
 // ---- Card UI ----
 
 /** Props the slot injects into {@link ConfigCard}. */
@@ -189,9 +157,6 @@ function summaryRow(form: CardForm, shell: CardShell, t: TranslateLike): React.R
  * @returns the card element.
  */
 function ConfigCard({ t, card, view }: ConfigCardProps): React.ReactElement {
-  // MCP hand-off confirmation flow: 'asking' when the user flips useMcp on,
-  // 'guide' after they answer "not configured yet" (shows the patch snippet).
-  const [mcpConfirm, setMcpConfirm] = React.useState<'idle' | 'asking' | 'guide'>('idle')
   // `useSyncExternalStore` rather than subscribe-in-an-effect: a publish landing
   // between the first render and the effect would otherwise be lost, leaving the
   // card on "loading" until the next user input. `shell()` returns a cached
@@ -221,7 +186,6 @@ function ConfigCard({ t, card, view }: ConfigCardProps): React.ReactElement {
   }
 
   const key = form.keyState()
-  const onMcpToggled = (checked: boolean) => setMcpConfirm(checked ? 'asking' : 'idle')
 
   // No collapsible header: the manager's detail page already shows the plugin's
   // name and this entry's summary line above the config section, so a second
@@ -241,17 +205,15 @@ function ConfigCard({ t, card, view }: ConfigCardProps): React.ReactElement {
         t('readOnly.note'),
       ),
     React.createElement(KeyField, { form, keyState: key, t }),
-    // Field order is the model's; the toggle that opens the MCP guide is the
-    // only field the view reacts to beyond staging its draft.
+    // Field order is the model's; every row renders its own declaration and
+    // routes edits back into the staged form.
     FIELDS.map(spec => React.createElement(FieldRow, {
       key: spec.field,
       form,
       spec,
       shell,
       t,
-      onBooleanToggle: spec.field === 'useMcp' ? onMcpToggled : undefined,
     })),
-    React.createElement(McpPanel, { state: mcpConfirm, set: setMcpConfirm, form, t }),
     footer(shell, form, key.dirty, t),
   )
 }
@@ -464,8 +426,6 @@ interface FieldRowProps {
   /** Namespace-bound translate (labels, hints and invalid copy are keys on the
    * spec, so the model stays language-free). */
   t: TranslateLike
-  /** Notified when a `boolean` field flips (used by MCP). */
-  onBooleanToggle?: (checked: boolean) => void
 }
 
 /**
@@ -474,10 +434,10 @@ interface FieldRowProps {
  * A component rather than a render helper so it can own its `useId` calls — see
  * {@link KeyField} for why a hook in a helper would be a hook-order hazard.
  * @param props - the form controller, the field's declaration, the card-wide
- *   projection, translate, and the boolean-toggle callback.
+ *   projection, and translate.
  * @returns the field row.
  */
-function FieldRow({ form, spec, shell, t, onBooleanToggle }: FieldRowProps): React.ReactElement {
+function FieldRow({ form, spec, shell, t }: FieldRowProps): React.ReactElement {
   const state = form.fieldState(spec.field)
   // Editing during a save would stage an edit the in-flight plan knows nothing
   // about; lock the controls for the duration instead.
@@ -488,9 +448,6 @@ function FieldRow({ form, spec, shell, t, onBooleanToggle }: FieldRowProps): Rea
   const inputId = React.useId()
   const messageId = React.useId()
   const inputClass = state.invalid ? 'dstav-input dstav-input-invalid' : 'dstav-input'
-  // The `useMcp` hint names the tool the switch hands off to; tool ids are the
-  // shared host vocabulary, so they ride in as an interpolation param.
-  const hintParams = spec.field === 'useMcp' ? { tool: TAVILY_MCP_TOOLS.search } : undefined
   return React.createElement(
     'div',
     { className: 'dstav-field' },
@@ -511,13 +468,13 @@ function FieldRow({ form, spec, shell, t, onBooleanToggle }: FieldRowProps): Rea
         )
         : null,
     ),
-    fieldControl(form, spec, state, inputId, messageId, inputClass, disabled, t, onBooleanToggle),
+    fieldControl(form, spec, state, inputId, messageId, inputClass, disabled, t),
     React.createElement(
       'p',
       { id: messageId, className: state.invalid ? 'dstav-invalid' : 'dstav-hint' },
       state.invalid
         ? t(spec.invalidKey ?? 'invalid.fallback')
-        : t(spec.hintKey, hintParams),
+        : t(spec.hintKey),
     ),
   )
 }
@@ -536,7 +493,6 @@ function FieldRow({ form, spec, shell, t, onBooleanToggle }: FieldRowProps): Rea
  * @param inputClass - class for text-like controls.
  * @param disabled - whether writes are impossible right now.
  * @param t - namespace-bound translate (the "(not set)" states).
- * @param onBooleanToggle - notified when a `boolean` field flips.
  * @returns the control element.
  */
 function fieldControl(
@@ -548,7 +504,6 @@ function fieldControl(
   inputClass: string,
   disabled: boolean,
   t: TranslateLike,
-  onBooleanToggle?: (checked: boolean) => void,
 ): React.ReactElement {
   if (spec.kind === 'select') {
     return React.createElement(
@@ -580,7 +535,6 @@ function fieldControl(
       disabled,
       onChange: (event: React.ChangeEvent<HTMLInputElement>) => {
         form.edit(spec.field, booleanText(event.target.checked))
-        onBooleanToggle?.(event.target.checked)
       },
     })
   }
@@ -596,132 +550,6 @@ function fieldControl(
     disabled,
     onChange: (event: React.ChangeEvent<HTMLInputElement>) => form.edit(spec.field, event.target.value),
   })
-}
-
-/**
- * The patch snippet to paste into a profile's `cordis.patch.yml` to mount the
- * Tavily remote MCP server. The README's MCP section carries the same snippet —
- * keep the two in step when either changes.
- *
- * The URL carries a `<…>` placeholder on purpose: a `!!js process.env.X`
- * expression reads the shell environment DSH was launched from, which does NOT
- * include `~/.dsh/.credentials.yaml`, so a literal the user fills in is the
- * reliable form. That placeholder is the snippet's ONE translated part — the rest
- * is verbatim YAML the user pastes (and the copied text is exactly the text on
- * screen, because both come from this one call).
- * @param t - namespace-bound translate.
- * @returns the snippet shown in the guide panel and copied to the clipboard.
- */
-function mcpPatchSnippet(t: TranslateLike): string {
-  return `- insert:
-    - id: mcp-tavily
-      name: '@deepseek-ai/dsh-mcp-client'
-      config:
-        transport: streamable-http
-        serverName: tavily
-        url: https://mcp.tavily.com/mcp/?tavilyApiKey=<${t('mcp.guide.snippetPlaceholder')}>
-        toolCallTimeoutMs: 60000
-        failOnStartupError: false`
-}
-
-/** Props of {@link McpPanel}. */
-interface McpPanelProps {
-  state: 'idle' | 'asking' | 'guide'
-  set: (next: 'idle' | 'asking' | 'guide') => void
-  form: CardForm
-  /** Namespace-bound translate, forwarded from the card. */
-  t: TranslateLike
-}
-
-/**
- * The MCP hand-off guide under the `useMcp` toggle.
- *
- * Three states: 'asking' (the user flipped the toggle on), 'guide' (they
- * answered "not configured yet" — show the snippet), and hidden once they
- * confirm the server is already configured. It is a component, not a helper
- * called from a branch, so it may legitimately own state (the copy feedback) and
- * cannot become a conditional-hook bug later.
- * @param props - panel state, its setter, the form controller and translate.
- * @returns the panel, or `null` when it does not apply.
- */
-function McpPanel({ state, set, form, t }: McpPanelProps): React.ReactElement | null {
-  const [copy, setCopy] = React.useState<'idle' | 'copied' | 'failed'>('idle')
-  if (state === 'idle') return null
-  // The panel only makes sense while a `useMcp: true` draft is staged; a discard
-  // (or flipping the toggle back) collapses it.
-  if (form.booleanField('useMcp') !== true) return null
-
-  if (state === 'asking') {
-    return React.createElement(
-      'div',
-      { className: 'dstav-mcp-panel', role: 'status' },
-      React.createElement('p', { className: 'dstav-mcp-title' }, t('mcp.asking.title')),
-      React.createElement(
-        'div',
-        { className: 'dstav-mcp-actions' },
-        React.createElement('button', { type: 'button', className: 'dstav-mcp-yes', onClick: () => set('idle') }, t('mcp.asking.yes')),
-        React.createElement(
-          'button',
-          {
-            type: 'button',
-            className: 'dstav-mcp-no',
-            // Entering the guide starts a fresh visit, so the copy feedback must
-            // not carry over: the panel is not unmounted between phases, and a
-            // stale "Copied" would claim a clipboard write from a previous visit.
-            onClick: () => { setCopy('idle'); set('guide') },
-          },
-          t('mcp.asking.no'),
-        ),
-      ),
-    )
-  }
-
-  const snippet = mcpPatchSnippet(t)
-  const copyLabel = copy === 'copied'
-    ? t('mcp.guide.copied')
-    : copy === 'failed' ? t('mcp.guide.copyFailed') : t('mcp.guide.copy')
-  return React.createElement(
-    'div',
-    { className: 'dstav-mcp-panel' },
-    React.createElement(
-      'p',
-      { className: 'dstav-mcp-title' },
-      t('mcp.guide.title'),
-    ),
-    React.createElement('pre', { className: 'dstav-mcp-snippet' }, snippet),
-    React.createElement(
-      'div',
-      { className: 'dstav-mcp-actions' },
-      React.createElement(
-        'button',
-        {
-          type: 'button',
-          className: 'dstav-mcp-copy',
-          onClick: () => {
-            // `navigator.clipboard` is absent outside a secure context (plain
-            // `http://<lan-ip>:3080`), where `navigator.clipboard?.writeText(...)`
-            // would short-circuit the WHOLE chain: no rejection to catch and no
-            // `.then` to run, so the button would report nothing at all. A write
-            // can also reject (permission, non-secure origin). Both paths must
-            // land on the visible failure state. `snippet` is the very text
-            // rendered above — never a second copy of it.
-            const clipboard = navigator.clipboard
-            if (clipboard === undefined) { setCopy('failed'); return }
-            clipboard.writeText(snippet).then(() => setCopy('copied'), () => setCopy('failed'))
-          },
-        },
-        copyLabel,
-      ),
-      React.createElement('button', { type: 'button', className: 'dstav-mcp-back', onClick: () => set('asking') }, t('mcp.guide.back')),
-    ),
-    React.createElement(
-      'p',
-      { className: 'dstav-mcp-note' },
-      // The tool list is host vocabulary (`../shared.ts`), so it interpolates
-      // instead of living duplicated inside the dictionary.
-      t('mcp.guide.note', { tools: Object.values(TAVILY_MCP_TOOLS).join(' / ') }),
-    ),
-  )
 }
 
 /**

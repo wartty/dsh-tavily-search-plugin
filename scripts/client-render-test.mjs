@@ -13,18 +13,27 @@
  * 然后真的调用 `apply(ctx)`，把插槽注册拿到的组件按**宿主的 props 合并顺序**
  * （`...injected, ...ownerProps`，owner 胜出，见
  * `dsh-client-ui-renderer/lib/client.js:771-777`）渲染出来。覆盖的缺陷：
- *   R1 0.2.2 单槽注册：只向 `plugins.item` 注册；`settings.plugins.tab` 必须保持
- *      零注册（旧设置区由只读 inventory 接管，第三方配置页按规范只属于 manager）
+ *   R1 0.3 四槽注册：`plugins.item` 一份 + **keyed** `tool.call.toolview` 三份
+ *      （key 分别是 tavily_extract / tavily_map / tavily_crawl）；`settings.plugins.tab`
+ *      必须保持零注册（旧设置区由只读 inventory 接管，第三方配置页只属于 manager）
+ *   R2 折叠头移除：`view: 'page'` 直接渲染表单体 —— page 树里不得再出现
+ *      `.dstav-header` / `aria-expanded` 按钮 / chevron；`view: 'summary'` 不受影响
+ *   R3 配置卡片字段：MCP 引导面板与 `useMcp` 已删；`FIELDS` 21 项全部渲染出
+ *      label/控件；9 个新工具字段（toolsEnabled / extractDepth / extractFormat /
+ *      6 个数字字段）的控件类型、词表与越界校验
+ *   T1 工具对话卡片：preparing / start / result 三阶段、meta 计数、truncated、
+ *      失败 code、`content`/`argsRaw` 的展开体、宿主 disclosure 与本地回退、
+ *      en 语言，以及 `summarize` / `detailsText` 的分支（bundle 只导出
+ *      `apply`/`inject`，用注册组件做探针，见 §14h）
  *   F1 prop 撞名（owner 的 `form` 顶掉控制器 → 崩溃 + entry 被除名）
  *   F2 日期草稿必须在视图里可见地标红
- *   F4 clipboard 缺失 / 写失败都要进失败态，且重进 guide 要复位
  *   F5 根元素不是 `li`
  *   F6 加载期 summary 不得谎报"只读"
  *   F8 label/aria-describedby 的程序化关联、实例内唯一 id、双卡片不撞 id
- *   R2 折叠头移除：`view: 'page'` 直接渲染表单体 —— page 树里不得再出现
- *      `.dstav-header` / `aria-expanded` 按钮 / chevron；`view: 'summary'` 不受影响
  *
- * 运行前提：先构建（`pnpm run build` / `./node_modules/.bin/tsdown`）。
+ * 运行前提：先构建（`pnpm run build` / `./node_modules/.bin/tsdown`）——
+ * 需要 `lib/client.js`（被测组件）与 `lib/card-model.js`（FIELDS / 文案表作为
+ * 断言期望值）。
  */
 
 import { existsSync } from 'node:fs'
@@ -256,6 +265,28 @@ const clientModule = loadCalls[0].factory(name => {
 })
 check(typeof clientModule.apply === 'function' && Array.isArray(clientModule.inject), 'factory 导出 apply 与 inject 服务清单')
 
+// ---- 2b) 加载模型产物：FIELDS / 文案表作为断言的期望值 ----
+
+// 配置卡片由 client bundle 里内联的一份 FIELDS 驱动；`lib/card-model.js` 是同一
+// 声明的独立构建。拿它当期望值，两侧漂移时（字段少一个、文案键写错）当场发现。
+const CARD_MODEL_BUNDLE = new URL('../lib/card-model.js', import.meta.url)
+if (!existsSync(fileURLToPath(CARD_MODEL_BUNDLE))) {
+  console.error('缺少 lib/card-model.js —— 请先构建（./node_modules/.bin/tsdown）')
+  process.exit(1)
+}
+const { FIELDS, en: EN_COPY, zh: ZH_COPY } = await import(CARD_MODEL_BUNDLE.href)
+
+check(Array.isArray(FIELDS) && FIELDS.length === 21, `模型声明 21 个配置字段（实际 ${FIELDS?.length}）`)
+const kindsOf = kind => FIELDS.filter(spec => spec.kind === kind)
+check(
+  kindsOf('boolean').length === 1 && kindsOf('select').length === 5 && kindsOf('number').length === 10,
+  `字段构成：1 个布尔 + 5 个下拉 + 10 个数字（实际 ${kindsOf('boolean').length}/${kindsOf('select').length}/${kindsOf('number').length}；本轮新增 9 个工具字段）`,
+)
+check(
+  Object.keys(EN_COPY).length === Object.keys(ZH_COPY).length && Object.keys(ZH_COPY).length > 0,
+  '模型导出键数一致的 zh/en 文案表',
+)
+
 // ---- 3) stub cordis 服务 ----
 
 const DEFAULTS = Object.freeze({
@@ -266,7 +297,15 @@ const DEFAULTS = Object.freeze({
   topic: 'general',
   chunksPerSource: 1,
   snippetMaxChars: 600,
-  useMcp: false,
+  toolsEnabled: true,
+  extractDepth: 'basic',
+  extractFormat: 'markdown',
+  timeoutSeconds: 120,
+  contentMaxChars: 20_000,
+  crawlLimit: 20,
+  crawlMaxDepth: 2,
+  crawlMaxBreadth: 20,
+  mapLimit: 50,
 })
 
 /**
@@ -403,6 +442,7 @@ function createHarness({
     snapshot,
     publish,
     registration: name => state.registrations.find(entry => entry.options.name === name),
+    registrations: name => state.registrations.filter(entry => entry.options.name === name),
     /** 触发 `credentials/reference-updated`，让卡片重读凭证状态（宿主事件路径）。 */
     invalidate: (ref = 'TAVILY_API_KEY') => { for (const listener of [...state.credentialEvents]) listener(ref) },
   }
@@ -450,14 +490,10 @@ const toggle = (node, checked) => node.props?.onChange?.({ target: { checked } }
 const flushMicrotasks = () => new Promise(resolve => setImmediate(resolve))
 
 // 0.2.2 起没有折叠头：`view: 'page'` 挂载即渲染表单体，不存在"展开"步骤 ——
-// 旧的 expand() helper（点击 .dstav-header）随之删除。
+// 旧的 expand() helper（点击 .dstav-header）随之删除；MCP 引导面板（useMcp →
+// 复制配置）已从源码移除，对应的 openGuide/setClipboard helper 也一并删除。
 
-/** 装/拆一个可用的 navigator.clipboard（Node 自带的 navigator 只有 userAgent）。 */
-function setClipboard(clipboard) {
-  Object.defineProperty(globalThis, 'navigator', { value: { clipboard }, configurable: true, writable: true })
-}
-
-// ---- 4) 注册契约（R1 单槽） + F1 ----
+// ---- 4) 注册契约（R1 四槽） + F1 ----
 
 const harness = createHarness({ locale: 'zh' })
 noThrow(() => clientModule.apply(harness.ctx), 'apply(ctx) 注册成功')
@@ -465,17 +501,43 @@ noThrow(() => clientModule.apply(harness.ctx), 'apply(ctx) 注册成功')
 await flushMicrotasks()
 const tab = harness.registration('settings.plugins.tab')
 const item = harness.registration('plugins.item')
+const toolCards = harness.registrations('tool.call.toolview')
 check(item !== undefined, 'plugins.item 注册了一份条目')
 check(tab === undefined, 'R1: settings.plugins.tab 零注册（0.2.2 旧设置区由只读 inventory 接管，配置页只属于 Plugin Manager）')
-check(harness.state.registrations.length === 1, 'R1: apply 只产生这一份插槽注册')
+check(
+  harness.state.registrations.length === 4,
+  `R1: apply 共产生 4 份插槽注册 = 1 份 plugins.item + 3 份 tool.call.toolview（实际 ${harness.state.registrations.length}）`,
+)
+check(toolCards.length === 3, `R1: tool.call.toolview 注册三份（实际 ${toolCards.length}）`)
+const wireKeys = toolCards.map(entry => entry.options.key)
+check(
+  ['tavily_extract', 'tavily_map', 'tavily_crawl'].every(key => wireKeys.includes(key)),
+  `R1: 三张工具卡的 key 就是三个 wire 工具名（实际 ${wireKeys.join(', ') || '无'}）`,
+)
+check(
+  toolCards.length === 3 && toolCards.every(entry => entry.component === toolCards[0].component),
+  'R1: 三张工具卡共用同一个组件（按 wire 名分键，不复制实现）',
+)
+check(
+  toolCards.length === 3 && toolCards.every(entry => entry.options.locale === 'web-search-tavily'),
+  'R1: 工具卡注册同样声明 locale 命名空间（文案随语言切换）',
+)
+const KIND_BY_WIRE = { tavily_extract: 'extract', tavily_map: 'map', tavily_crawl: 'crawl' }
+const toolInjectOk = toolCards.every(entry => {
+  const injected = entry.options.inject()
+  return injected.kind === KIND_BY_WIRE[entry.options.key] && typeof injected.t === 'function'
+})
+check(toolInjectOk, 'R1: 每张工具卡的 inject face 注入正确的 kind 与绑定的 t')
 check(item?.options.id === 'web-search-tavily', '条目 id 仍是设置命名空间 web-search-tavily')
+check(item?.options.locale === 'web-search-tavily', '条目注册声明 locale 命名空间')
 const zhLabel = typeof item?.options.label === 'function' ? item.options.label() : undefined
-check(zhLabel === 'Tavily 网页搜索', 'label thunk 经 locale 服务解析为中文标题')
+check(zhLabel === 'Tavily', 'label thunk 经 locale 服务解析为「Tavily」（title 改为语言中立）')
 
 const itemInjected = item.options.inject()
 check(!('form' in itemInjected), 'F1: inject face 不占用 owner 保留名 form')
 check('card' in itemInjected, 'F1: 控制器挂在 card 上')
 check(!('view' in itemInjected), 'R1: 不注入 view —— 列表行与详情页的视图都由 manager（owner）传入')
+check(typeof itemInjected.t === 'function', 'F1: inject face 同时注入绑定的 t')
 
 // owner props 就是宿主的 PluginConfigViewProps：view + form:{state,mutate}。
 const ownerForm = { state: { value: {} }, mutate() {} }
@@ -505,7 +567,8 @@ check(findAll(pageView?.tree ?? [], node => classList(node).includes('dstav-card
 const summaryProps = mergeProps(item, { view: 'summary' })
 const summaryView = noThrow(() => react.mount(item.component, summaryProps), 'view=summary 渲染成功不抛错')
 check(summaryView?.tree[0]?.type === 'span' && classList(summaryView.tree[0]).includes('dstav-summary'), 'summary 是 dstav-summary 一行')
-check(summaryView?.text.includes('Tavily API 搜索提供方') === true, 'summary 文案来自描述')
+check(summaryView?.text.includes('让网页搜索走 Tavily API') === true, 'summary 文案来自新的 description（zh）')
+check(summaryView?.text.includes('原生 extract / map / crawl 工具') === true, 'summary 描述提到三个新工具（extract / map / crawl）')
 check(summaryView?.text.includes('密钥已配置') === true, 'summary 带上凭证状态')
 check(findAll(summaryView?.tree ?? [], node => classList(node).includes('dstav-header')).length === 0, 'R2: summary 视图同样没有 .dstav-header（一行 span 不受折叠头移除影响）')
 check(findAll(summaryView?.tree ?? [], node => node.type === 'button').length === 0, 'R2: summary 行里没有任何按钮（旧头部的展开按钮/未保存徽标不再由卡片渲染）')
@@ -514,46 +577,164 @@ check(findAll(summaryView?.tree ?? [], node => node.type === 'button').length ==
 
 const dictionaries = harness.state.dictionaries.get('web-search-tavily')
 check(dictionaries !== undefined && typeof dictionaries.en?.title === 'string' && typeof dictionaries.zh?.title === 'string', '字典以 namespace 注册，en/zh 两半在同一次注册里')
+check(dictionaries?.zh?.title === 'Tavily' && dictionaries?.en?.title === 'Tavily', 'title 文案是语言中立的「Tavily」')
 // 0.2.2 起卡片自身不渲染标题（标题/描述由 manager 详情页负责），页面里的中文
 // 文案改为验证 locale 驱动的表单体文本；标题的 locale 解析见上面 label thunk 断言。
 check(pageView?.text.includes('保存') === true, '中文文案经 locale.bind 出现在渲染结果里（footer 的保存按钮）')
 check(pageView?.text.includes('TAVILY_API_KEY') === true, 't(key, params) 的插值一路到视图（key.hint 的 {ref}）')
+
+// 新字段文案：9 组字段文案（label/hint/invalid）都必须在 zh/en 两本字典里。
+const fieldCopyKeys = FIELDS.flatMap(spec => [spec.labelKey, spec.hintKey, ...spec.invalidKey === undefined ? [] : [spec.invalidKey]])
+check(
+  fieldCopyKeys.every(key => typeof dictionaries?.zh?.[key] === 'string' && typeof dictionaries?.en?.[key] === 'string'),
+  `FIELDS 的 ${fieldCopyKeys.length} 个 label/hint/invalid 文案键在 zh/en 字典里都存在`,
+)
+// 工具卡文案：3 个标题 + 6 个阶段/操作 + 4 个计数模板。
+const TOOL_COPY_KEYS = [
+  'tool.extract.title', 'tool.map.title', 'tool.crawl.title',
+  'tool.preparing', 'tool.running', 'tool.failed', 'tool.truncated', 'tool.showDetails', 'tool.hideDetails',
+  'tool.summary.urls', 'tool.summary.pages', 'tool.summary.results', 'tool.summary.failed',
+]
+check(
+  TOOL_COPY_KEYS.every(key => typeof dictionaries?.zh?.[key] === 'string' && typeof dictionaries?.en?.[key] === 'string'),
+  `工具卡 ${TOOL_COPY_KEYS.length} 个文案 key 在 zh/en 字典里都齐备`,
+)
+check(
+  dictionaries?.zh?.['tool.summary.results'] === '{ok} 成功 · {failed} 失败'
+  && dictionaries?.en?.['tool.summary.results'] === '{ok} extracted · {failed} failed',
+  '工具卡计数模板保留 {ok}/{failed} 占位符（插值由 bindTranslate 负责）',
+)
+
 const englishHarness = createHarness({ locale: 'en' })
 clientModule.apply(englishHarness.ctx)
 const englishItem = englishHarness.registration('plugins.item')
 const englishView = react.mount(englishItem.component, mergeProps(englishItem, { view: 'page' }))
-check(typeof englishItem.options.label === 'function' && englishItem.options.label() === 'Tavily Web Search', 'en 语言下标题经 label thunk 切到英文')
+check(typeof englishItem.options.label === 'function' && englishItem.options.label() === 'Tavily', 'en 语言下 label thunk 仍解析为「Tavily」')
+const englishSummary = react.mount(englishItem.component, mergeProps(englishItem, { view: 'summary' }))
+check(englishSummary.text.includes('Web search through the Tavily API') === true, 'en 语言下 summary 描述是英文（locale 切换生效）')
 check(englishView.text.includes('Endpoint') === true, 'en 语言下字段标签是英文')
 check(englishView.text.includes('Save') === true, 'en 语言下 footer 是英文（表单体整体跟随语言）')
 
-// ---- 7) F4：复制配置的失败态与复位 ----
+// ---- 7) R3：配置卡片字段清单（MCP 引导面板已移除） ----
 
-/** 走到 guide 态：打开 useMcp → 回答"未配置"（0.2.2 无折叠头，挂载即表单）。 */
-function openGuide(view) {
-  toggle(byClass(view.tree, 'dstav-checkbox')[0], true)
-  click(byClass(view.tree, 'dstav-mcp-no')[0])
-  return byClass(view.tree, 'dstav-mcp-panel')[0]
-}
-
-setClipboard(undefined)
-const noClipboardView = react.mount(item.component, mergeProps(item, { view: 'page' }))
-openGuide(noClipboardView)
-check(noClipboardView.text.includes('复制配置') === true, 'guide 态渲染出"复制配置"按钮')
-click(byClass(noClipboardView.tree, 'dstav-mcp-copy')[0])
-check(noClipboardView.text.includes('复制失败,请手动选择') === true, 'F4: navigator.clipboard 缺失时进入失败态（不再是静默无反应）')
-
-const clipboardCalls = []
-setClipboard({ writeText: async text => { clipboardCalls.push(text) } })
-const copiedView = react.mount(item.component, mergeProps(item, { view: 'page' }))
-openGuide(copiedView)
-click(byClass(copiedView.tree, 'dstav-mcp-copy')[0])
+const fieldsHarness = createHarness({ locale: 'zh' })
+clientModule.apply(fieldsHarness.ctx)
 await flushMicrotasks()
-check(copiedView.text.includes('已复制') === true, 'F4: 复制成功进入 copied 态')
-check(clipboardCalls.length === 1 && clipboardCalls[0].includes('mcp-tavily'), '复制的是屏幕上那段 patch 片段')
-click(byClass(copiedView.tree, 'dstav-mcp-back')[0])
-click(byClass(copiedView.tree, 'dstav-mcp-no')[0])
-check(copiedView.text.includes('复制配置') === true && copiedView.text.includes('已复制') === false, 'F4: 重新进入 guide 时复制状态复位')
-setClipboard(undefined)
+const fieldsRegistration = fieldsHarness.registration('plugins.item')
+const fieldsView = noThrow(
+  () => react.mount(fieldsRegistration.component, mergeProps(fieldsRegistration, { view: 'page' })),
+  '配置卡片（含 9 个新字段）渲染不抛错',
+)
+
+// 源码已删 MCP 引导面板与 useMcp：视图里不得再出现任何 .dstav-mcp* 节点或引导文案。
+check(
+  findAll(fieldsView?.tree ?? [], node => classList(node).some(name => name.startsWith('dstav-mcp'))).length === 0
+  && fieldsView?.text.includes('复制配置') === false,
+  'R3: 配置页不再渲染 MCP 引导面板（useMcp 字段与 mcp.* 文案已移除）',
+)
+
+// FIELDS 21 项全部渲染出 label + 控件，且 label.htmlFor 指向控件 id（现有 helper 配对）。
+const unpaired = FIELDS.filter(spec => controlForLabel(fieldsView?.tree ?? [], ZH_COPY[spec.labelKey]) === undefined)
+check(
+  unpaired.length === 0,
+  `R3: FIELDS 全部 ${FIELDS.length} 项都渲染出配对的 label 与控件${unpaired.length === 0 ? '' : `（缺失：${unpaired.map(spec => spec.field).join(', ')}）`}`,
+)
+const renderedLabels = findAll(fieldsView?.tree ?? [], node => node.type === 'label')
+check(
+  renderedLabels.length === FIELDS.length + 1,
+  `R3: 卡片渲染 ${renderedLabels.length} 个 label = 21 个字段 + API key 行`,
+)
+check(
+  byClass(fieldsView?.tree ?? [], 'dstav-field').length === FIELDS.length + 1,
+  `R3: 卡片渲染 ${byClass(fieldsView?.tree ?? [], 'dstav-field').length} 个 .dstav-field = 21 个字段 + API key 行`,
+)
+check(
+  byClass(fieldsView?.tree ?? [], 'dstav-header').length === 0
+  && findAll(fieldsView?.tree ?? [], node => node.props?.['aria-expanded'] !== undefined).length === 0,
+  'R3: 配置卡片仍无 .dstav-header、无展开步骤（挂载即表单体）',
+)
+
+// 布尔字段：toolsEnabled 是原生 checkbox，初值来自默认 true；切换走 staging（不写宿主）。
+const toolsEnabledLabel = ZH_COPY['field.toolsEnabled.label']
+const toolsEnabledInput = controlForLabel(fieldsView?.tree ?? [], toolsEnabledLabel)
+check(
+  toolsEnabledInput?.props?.type === 'checkbox' && toolsEnabledInput?.props?.checked === true,
+  'R3: toolsEnabled 渲染为 checkbox 且初值取自默认 true',
+)
+toggle(toolsEnabledInput, false)
+check(
+  controlForLabel(fieldsView?.tree ?? [], toolsEnabledLabel)?.props?.checked === false,
+  'R3: 取消 toolsEnabled 后 checkbox 跟随草稿（布尔编辑只进 staged，不直接写宿主）',
+)
+toggle(controlForLabel(fieldsView?.tree ?? [], toolsEnabledLabel), true)
+
+/** 一个 `<select>` 的选项值列表（空串选项 = "继承下层"）。 */
+const optionValues = control => (control?.children ?? [])
+  .filter(child => isElement(child) && child.type === 'option')
+  .map(child => child.props.value)
+
+// 下拉字段：extractDepth / extractFormat 的选项必须等于共享词表（空值选项除外）。
+const extractDepthSpec = FIELDS.find(spec => spec.field === 'extractDepth')
+const extractFormatSpec = FIELDS.find(spec => spec.field === 'extractFormat')
+const extractDepthSelect = controlForLabel(fieldsView?.tree ?? [], ZH_COPY['field.extractDepth.label'])
+check(extractDepthSelect?.type === 'select', 'R3: extractDepth 渲染为 <select>')
+check(
+  JSON.stringify(optionValues(extractDepthSelect)) === JSON.stringify(['', 'basic', 'advanced']),
+  `R3: extractDepth 选项 = 空值 + 词表 [basic, advanced]（实际 ${JSON.stringify(optionValues(extractDepthSelect))}）`,
+)
+check(extractDepthSelect?.props?.value === 'basic', 'R3: extractDepth 初值取自默认 basic')
+const extractFormatSelect = controlForLabel(fieldsView?.tree ?? [], ZH_COPY['field.extractFormat.label'])
+check(extractFormatSelect?.type === 'select', 'R3: extractFormat 渲染为 <select>')
+check(
+  JSON.stringify(optionValues(extractFormatSelect)) === JSON.stringify(['', 'markdown', 'text']),
+  `R3: extractFormat 选项 = 空值 + 词表 [markdown, text]（实际 ${JSON.stringify(optionValues(extractFormatSelect))}）`,
+)
+check(extractFormatSelect?.props?.value === 'markdown', 'R3: extractFormat 初值取自默认 markdown')
+check(
+  JSON.stringify(optionValues(extractDepthSelect).slice(1)) === JSON.stringify(extractDepthSpec?.options)
+  && JSON.stringify(optionValues(extractFormatSelect).slice(1)) === JSON.stringify(extractFormatSpec?.options),
+  'R3: 两个下拉的非空选项与模型声明的词表逐项一致（不与请求体词表漂移）',
+)
+
+// 数字字段：输入 9999 —— 只应在"越过上界"的字段上出现 invalid 文案与 aria-invalid。
+const timeoutLabel = ZH_COPY['field.timeoutSeconds.label']
+const timeoutInput = controlForLabel(fieldsView?.tree ?? [], timeoutLabel)
+check(timeoutInput?.props?.inputMode === 'numeric' || timeoutInput?.props?.type === 'text', 'R3: 新数字字段 timeoutSeconds 渲染为文本输入（inputMode=numeric）')
+changeText(timeoutInput, '9999')
+check(
+  controlForLabel(fieldsView?.tree ?? [], timeoutLabel)?.props?.['aria-invalid'] === true
+  && fieldsView?.text.includes('必须是 5–300 的整数') === true,
+  'R3: timeoutSeconds=9999 越界 → aria-invalid + 专用 invalid 文案（不是通用页脚提示）',
+)
+changeText(controlForLabel(fieldsView?.tree ?? [], timeoutLabel), '300')
+check(
+  controlForLabel(fieldsView?.tree ?? [], timeoutLabel)?.props?.['aria-invalid'] === undefined,
+  'R3: 改回合法值（上界 300）后 invalid 状态撤下',
+)
+
+const numericFields = kindsOf('number')
+const numericMismatches = []
+for (const spec of numericFields) {
+  const label = ZH_COPY[spec.labelKey]
+  const input = controlForLabel(fieldsView?.tree ?? [], label)
+  if (input === undefined) {
+    numericMismatches.push(`${spec.field}: 没有可配对的控件`)
+    continue
+  }
+  changeText(input, '9999')
+  const next = controlForLabel(fieldsView?.tree ?? [], label)
+  // 9999 越过了所有声明的上界；没有上界的字段（days / snippetMaxChars /
+  // contentMaxChars）在 min 之上，仍然合法 —— 这正是"只有草稿非法才标红"。
+  const expectInvalid = spec.max !== undefined
+  const ariaInvalid = next?.props?.['aria-invalid'] === true
+  const invalidCopy = fieldsView?.text.includes(ZH_COPY[spec.invalidKey]) === true
+  if (ariaInvalid !== expectInvalid) numericMismatches.push(`${spec.field}: aria-invalid=${ariaInvalid}，期望 ${expectInvalid}`)
+  if (invalidCopy !== expectInvalid) numericMismatches.push(`${spec.field}: invalid 文案=${invalidCopy}，期望 ${expectInvalid}`)
+}
+check(
+  numericMismatches.length === 0,
+  `R3: ${numericFields.length} 个数字字段的 aria-invalid / invalid 文案只在上界越界时出现${numericMismatches.length === 0 ? '' : `（${numericMismatches.join('；')}）`}`,
+)
 
 // ---- 8) F5：根元素不是 li ----
 
@@ -598,7 +779,7 @@ check(
   'F8: 每个控件都用 aria-describedby 指向唯一的提示/非法文案节点',
 )
 const checkbox = findAll(ariaTree, node => node.type === 'input' && node.props.type === 'checkbox')[0]
-check(checkbox !== undefined && checkbox.props.role === undefined && checkbox.props['aria-checked'] === undefined && typeof checkbox.props['aria-describedby'] === 'string', 'F8: useMcp 保持原生 checkbox 语义（不加多余 role/aria-checked，只补 describedby）')
+check(checkbox !== undefined && checkbox.props.role === undefined && checkbox.props['aria-checked'] === undefined && typeof checkbox.props['aria-describedby'] === 'string', 'F8: toolsEnabled 保持原生 checkbox 语义（不加多余 role/aria-checked，只补 describedby）')
 const idsInOneCard = findAll(ariaTree, node => typeof node.props?.id === 'string').map(node => node.props.id)
 check(new Set(idsInOneCard).size === idsInOneCard.length, `F8: 单张卡片内 id 唯一（${idsInOneCard.length} 个）`)
 check(idsInOneCard.some(id => id.includes(':r')) === true, 'F8: id 由 useId 派生，不再是写死的 dstav-api-key / dstav-<field>')
@@ -770,16 +951,483 @@ await flushMicrotasks()
 const staleKey = keyFieldOf(staleView.tree)
 check(
   staleKey.note === undefined
-  && staleKey.input?.props.disabled === false
+  && staleKey.input?.props?.disabled === false
   && staleView.text.includes('状态未知'),
   'F7: 已知只读后读取失败 → 回到"状态未知"、撤下只读解释并解除禁用（旧事实不再锁死界面）',
 )
 
-// ---- 14) 服务缺失：注册分支不抛错、不注册 ----
+// ---- 14) T1：工具对话卡片（keyed tool.call.toolview） ----
+
+/** 卡片的 wire 工具名（与注册 key 一一对应）。 */
+const WIRE_NAMES = { extract: 'tavily_extract', map: 'tavily_map', crawl: 'tavily_crawl' }
+/** 三个 kind 的卡片标题（zh）。 */
+const TOOL_TITLES_ZH = { extract: 'Tavily 提取', map: 'Tavily 站点地图', crawl: 'Tavily 爬取' }
+/** 三个 kind 的卡片标题（en）。 */
+const TOOL_TITLES_EN = { extract: 'Tavily extract', map: 'Tavily site map', crawl: 'Tavily crawl' }
+
+/**
+ * 造一个 `ToolArgsLike` 替身：`text`/`value` 只回答声明过的键，其余 undefined，
+ * `has` 与声明保持一致（宿主在参数流式到达时就是这个形状）。
+ */
+function toolArgs({ text = {}, value = {} } = {}) {
+  return {
+    text: key => (typeof text[key] === 'string' ? text[key] : undefined),
+    value: key => (Object.hasOwn(value, key) ? value[key] : undefined),
+    has: key => Object.hasOwn(text, key) || Object.hasOwn(value, key),
+  }
+}
+
+/** 造一个工具调用 block（`ToolViewBlockLike`）。 */
+function toolBlock(kind, overrides = {}) {
+  return { name: WIRE_NAMES[kind], args: toolArgs(), ...overrides }
+}
+
+/** 一段工具结果内容（text blocks）。 */
+const textContent = (...texts) => texts.map(text => ({ type: 'text', text }))
+
+/** 按宿主合并顺序挂载一张工具卡；owner props 覆盖 inject face（owner 胜出）。 */
+function mountToolCard(kind, ownerProps, onHarness = harness) {
+  const registration = onHarness.registrations('tool.call.toolview').find(entry => entry.options.key === WIRE_NAMES[kind])
+  return react.mount(registration.component, mergeProps(registration, {
+    toolName: WIRE_NAMES[kind],
+    callId: `call-${kind}`,
+    ...ownerProps,
+  }))
+}
+
+const toolHead = tree => byClass(tree, 'dstav-tool-head')[0]
+const toolTitle = tree => {
+  const node = byClass(tree, 'dstav-tool-title')[0]
+  return node === undefined ? undefined : textOf(node)
+}
+const toolSummary = tree => {
+  const node = byClass(tree, 'dstav-tool-summary')[0]
+  return node === undefined ? undefined : textOf(node)
+}
+const toolBodyText = tree => {
+  const node = byClass(tree, 'dstav-tool-body')[0]
+  return node === undefined ? undefined : textOf(node)
+}
+
+/**
+ * Chat 层 disclosure 的正常形状：用本测试的 React 替身实现 useState，点击 head
+ * 即触发整树同步重渲染。
+ */
+function useLocalDisclosure() {
+  const [expanded, setExpanded] = react.useState(false)
+  return { expanded, setExpanded, toggle: () => setExpanded(current => !current) }
+}
+
+/**
+ * owner 持有的 disclosure：状态在组件外，组件必须读它而不是自己的 state；
+ * 展开后要 owner 重渲染（`mount.rerender()`）才反映到树上。
+ */
+function createOwnerDisclosure(initial = false) {
+  const store = { expanded: initial }
+  let calls = 0
+  const hook = () => {
+    calls++
+    return {
+      expanded: store.expanded,
+      setExpanded(open) { store.expanded = open },
+      toggle() { store.expanded = !store.expanded },
+    }
+  }
+  return { store, hook, calls: () => calls }
+}
+
+/** 固定形态的 disclosure 替身：探针只需要"已收起 / 已展开"。 */
+const closedDisclosure = () => ({ expanded: false, setExpanded() {}, toggle() {} })
+const openDisclosure = () => ({ expanded: true, setExpanded() {}, toggle() {} })
+
+/**
+ * `summarize` 是 bundle 内部纯函数（模块只导出 `apply`/`inject`，无法直接
+ * import）：用注册组件做探针，summary 节点的文本就是它的返回值；组件不渲染
+ * summary 节点时等价于空串。
+ */
+function summarizeVia(kind, phase, block) {
+  const view = mountToolCard(kind, { phase, block, useDisclosure: closedDisclosure })
+  return toolSummary(view.tree) ?? ''
+}
+
+/**
+ * `detailsText` 的探针：强制展开，`.dstav-tool-body` 的文本就是它的返回值；
+ * 没有 body 节点即 `undefined`（此时 head 也会 disabled、不渲染 chevron）。
+ */
+function detailsVia(phase, block) {
+  const view = mountToolCard('extract', { phase, block, useDisclosure: openDisclosure })
+  return toolBodyText(view.tree)
+}
+
+// ---- 14a) preparing：三种 kind 的标题 / "准备中…" / 无展开体 ----
+
+const preparingViews = {}
+for (const kind of ['extract', 'map', 'crawl']) {
+  const view = mountToolCard(kind, { phase: 'preparing', block: toolBlock(kind) })
+  preparingViews[kind] = view
+  check(
+    view.tree[0]?.props?.className === 'dstav-tool' && view.tree[0]?.props?.['data-tool'] === WIRE_NAMES[kind],
+    `T1 ${kind}: preparing 根节点是 .dstav-tool 且 data-tool=${WIRE_NAMES[kind]}`,
+  )
+  check(toolTitle(view.tree) === TOOL_TITLES_ZH[kind], `T1 ${kind}: preparing 标题是「${TOOL_TITLES_ZH[kind]}」`)
+  check(toolSummary(view.tree) === '准备中…', `T1 ${kind}: preparing summary 是「准备中…」`)
+  check(toolBodyText(view.tree) === undefined, `T1 ${kind}: preparing 没有展开体（body 不渲染）`)
+  check(toolHead(view.tree)?.props?.['aria-expanded'] === false, `T1 ${kind}: preparing 的 head aria-expanded=false`)
+}
+check(
+  ['extract', 'map', 'crawl'].every(kind => toolHead(preparingViews[kind].tree)?.props?.disabled === true),
+  'T1: preparing 阶段没有可展开内容，head 全部禁用（图标/标题仍在）',
+)
+check(
+  findAll(preparingViews.extract.tree, node => classList(node).some(name => name.startsWith('dstav-tool-chevron'))).length === 0,
+  'T1: 没有可展开内容时不渲染 chevron',
+)
+
+// ---- 14b) start：summary 回显输入，默认收起 ----
+
+const extractStart = mountToolCard('extract', {
+  phase: 'start',
+  block: toolBlock('extract', { args: toolArgs({ value: { urls: ['https://a.example', 'https://b.example'] } }) }),
+})
+check(toolSummary(extractStart.tree) === '执行中… · 2 URLs', `T1 extract: start summary 含 URL 数量（实际「${toolSummary(extractStart.tree)}」）`)
+check(toolHead(extractStart.tree)?.props?.['aria-expanded'] === false, 'T1 extract: start 阶段默认不展开（aria-expanded=false）')
+
+const mapStart = mountToolCard('map', {
+  phase: 'start',
+  block: toolBlock('map', { args: toolArgs({ text: { url: 'https://docs.example.com/guide' } }) }),
+})
+check(toolSummary(mapStart.tree) === '执行中… · https://docs.example.com/guide', 'T1 map: start summary 回显输入 URL')
+
+const crawlStart = mountToolCard('crawl', {
+  phase: 'start',
+  block: toolBlock('crawl', { args: toolArgs({ text: { url: 'https://docs.example.com/' } }) }),
+})
+check(toolSummary(crawlStart.tree) === '执行中… · https://docs.example.com/', 'T1 crawl: start summary 回显输入 URL')
+
+const singleUrlStart = mountToolCard('extract', {
+  phase: 'start',
+  block: toolBlock('extract', { args: toolArgs({ value: { urls: ['https://only.example'] } }) }),
+})
+check(toolSummary(singleUrlStart.tree) === '执行中… · 1 URL', 'T1 extract: start 单个 URL 用单数「1 URL」')
+
+// start 阶段 argsRaw 已到达时可以先展开看参数。
+const argsRawText = '{"url":"https://docs.example.com"}'
+const rawStart = mountToolCard('map', {
+  phase: 'start',
+  block: toolBlock('map', { args: toolArgs({ text: { url: 'https://docs.example.com' } }), argsRaw: argsRawText }),
+})
+check(toolBodyText(rawStart.tree) === undefined, 'T1: start 阶段未展开时没有 body')
+click(toolHead(rawStart.tree))
+check(
+  toolHead(rawStart.tree)?.props?.['aria-expanded'] === true && toolBodyText(rawStart.tree) === argsRawText,
+  'T1: 点击 head 展开，body 取自 argsRaw（运行中可先看参数）',
+)
+
+// ---- 14c) result：meta 计数 / truncated / 展开体来自 content ----
+
+const extractResult = mountToolCard('extract', {
+  phase: 'result',
+  block: toolBlock('extract', { meta: { succeeded: 2, failed: 1, truncated: false }, content: textContent('Extracted body') }),
+})
+check(toolSummary(extractResult.tree) === '2 成功 · 1 失败', `T1 extract: result summary 报成功/失败数（实际「${toolSummary(extractResult.tree)}」）`)
+check(toolBodyText(extractResult.tree) === undefined, 'T1 extract: result 默认收起（没有 body）')
+click(toolHead(extractResult.tree))
+check(
+  toolHead(extractResult.tree)?.props?.['aria-expanded'] === true && toolBodyText(extractResult.tree) === 'Extracted body',
+  'T1 extract: 点击 head 展开，body 取自 block.content 的 text block',
+)
+check(
+  classList(byClass(extractResult.tree, 'dstav-tool-chevron')[0] ?? { props: {} }).includes('dstav-tool-chevron-open'),
+  'T1 extract: 展开后 chevron 进入 open 态',
+)
+click(toolHead(extractResult.tree))
+check(
+  toolHead(extractResult.tree)?.props?.['aria-expanded'] === false && toolBodyText(extractResult.tree) === undefined,
+  'T1 extract: 再点一次收起（aria-expanded=false，body 移除）',
+)
+
+const mapResult = mountToolCard('map', {
+  phase: 'result',
+  block: toolBlock('map', { meta: { count: 12 }, content: textContent('Site map body') }),
+})
+check(toolSummary(mapResult.tree) === '12 个链接', `T1 map: result summary 是站点链接数（实际「${toolSummary(mapResult.tree)}」）`)
+click(toolHead(mapResult.tree))
+check(toolBodyText(mapResult.tree) === 'Site map body', 'T1 map: 展开后 body 是 map 结果文本')
+
+const crawlResult = mountToolCard('crawl', {
+  phase: 'result',
+  block: toolBlock('crawl', { meta: { pages: 3, truncated: true }, content: textContent('Crawled page body') }),
+})
+check(toolSummary(crawlResult.tree) === '3 个页面 · 已截断', `T1 crawl: result summary 含页数与「已截断」（实际「${toolSummary(crawlResult.tree)}」）`)
+check(toolSummary(crawlResult.tree)?.includes('已截断') === true, 'T1 crawl: truncated 出现在 summary 横线上（不是只藏在结果里）')
+
+// ---- 14d) 失败：summary 带 code，警告徽标带「失败」 ----
+
+const failedView = mountToolCard('extract', {
+  phase: 'result',
+  block: toolBlock('extract', { isError: true, error: { name: 'Timeout', code: 'TAVILY_TIMEOUT' } }),
+})
+check(toolSummary(failedView.tree) === '失败 · TAVILY_TIMEOUT', `T1: isError + error.code → summary 是「失败 · code」（实际「${toolSummary(failedView.tree)}」）`)
+const warningBadge = byClass(failedView.tree, 'dstav-badge-warning')[0]
+check(warningBadge !== undefined && textOf(warningBadge) === '失败', 'T1: 失败调用显示 warning 色调徽标「失败」')
+check(byClass(failedView.tree, 'dstav-badge-warning').length === 1, 'T1: 失败徽标只渲染一个（不重复贴）')
+
+const failedNoCode = mountToolCard('map', {
+  phase: 'result',
+  block: toolBlock('map', { isError: true }),
+})
+check(toolSummary(failedNoCode.tree) === '失败', `T1: isError 但没有 error.code → 只报「失败」（实际「${toolSummary(failedNoCode.tree)}」）`)
+
+// ---- 14e) 展开体规则：非 text block 忽略 / result 不读 argsRaw / 6000 截断 ----
+
+const mixedContent = mountToolCard('extract', {
+  phase: 'result',
+  block: toolBlock('extract', { content: [{ type: 'image', text: '忽略我' }, { type: 'text', text: '保留我' }] }),
+})
+click(toolHead(mixedContent.tree))
+check(
+  toolBodyText(mixedContent.tree) === '保留我' && toolBodyText(mixedContent.tree)?.includes('忽略我') === false,
+  'T1: detailsText 只取 text block（非 text block 被忽略）',
+)
+
+const resultArgsOnly = mountToolCard('extract', {
+  phase: 'result',
+  block: toolBlock('extract', { argsRaw: '{"urls":["https://a"]}' }),
+})
+check(
+  toolBodyText(resultArgsOnly.tree) === undefined && toolHead(resultArgsOnly.tree)?.props?.disabled === true,
+  'T1: result 没有 text 内容时不出 body（argsRaw 不再当结果展示），head 禁用',
+)
+
+const longText = 'x'.repeat(6001)
+const truncatedResult = mountToolCard('extract', {
+  phase: 'result',
+  block: toolBlock('extract', { content: textContent(longText) }),
+})
+click(toolHead(truncatedResult.tree))
+const truncatedBody = toolBodyText(truncatedResult.tree)
+check(
+  truncatedBody?.length === 6001 && truncatedBody?.endsWith('…') === true,
+  `T1: 超长结果截断到 6000 字符 + 省略号（实际 ${truncatedBody?.length} 字符）`,
+)
+
+const collapsedNoDetails = mountToolCard('map', {
+  phase: 'result',
+  block: toolBlock('map', { meta: { count: 1 } }),
+  useDisclosure: openDisclosure,
+})
+check(
+  toolBodyText(collapsedNoDetails.tree) === undefined
+  && toolHead(collapsedNoDetails.tree)?.props?.disabled === true
+  && byClass(collapsedNoDetails.tree, 'dstav-tool-chevron').length === 0,
+  'T1: 没有可展开内容时即使 disclosure 展开也不渲染 body/chevron，head 禁用',
+)
+
+// ---- 14f) disclosure：宿主 hook 优先，缺失时回退本地 state ----
+
+const fallbackView = mountToolCard('extract', {
+  phase: 'result',
+  block: toolBlock('extract', { content: textContent('Fallback body') }),
+})
+// 刻意不传 useDisclosure：组件内部有本地 state 兜底。
+check(toolHead(fallbackView.tree)?.props?.['aria-expanded'] === false, 'T1: 未传 useDisclosure 时回退本地 state（初始收起）')
+click(toolHead(fallbackView.tree))
+check(
+  toolHead(fallbackView.tree)?.props?.['aria-expanded'] === true && toolBodyText(fallbackView.tree) === 'Fallback body',
+  'T1: 宿主没给 useDisclosure 时回退本地 state 也能展开',
+)
+
+const ownerDisclosure = createOwnerDisclosure(false)
+const ownerView = mountToolCard('crawl', {
+  phase: 'result',
+  block: toolBlock('crawl', { meta: { pages: 1, truncated: false }, content: textContent('Owner body') }),
+  useDisclosure: ownerDisclosure.hook,
+})
+check(ownerDisclosure.calls() > 0, 'T1: 组件调用宿主传入的 useDisclosure（不是只用自己的本地 state）')
+click(toolHead(ownerView.tree))
+check(ownerDisclosure.store.expanded === true, 'T1: 点击 head 走的是宿主 disclosure 的 toggle')
+check(
+  toolHead(ownerView.tree)?.props?.['aria-expanded'] === false,
+  'T1: 展开状态以宿主 hook 为准（owner 未重渲染前树保持收起）',
+)
+ownerView.rerender()
+check(
+  toolHead(ownerView.tree)?.props?.['aria-expanded'] === true && toolBodyText(ownerView.tree) === 'Owner body',
+  'T1: owner 重渲染后 aria-expanded 与 body 跟随宿主 disclosure',
+)
+
+// ---- 14g) en：标题 / summary 走 en 字典 ----
+
+const enPreparing = mountToolCard('extract', { phase: 'preparing', block: toolBlock('extract') }, englishHarness)
+check(
+  toolTitle(enPreparing.tree) === TOOL_TITLES_EN.extract && toolSummary(enPreparing.tree) === 'Preparing…',
+  `T1 en: preparing 的标题与 summary 是英文（实际「${toolTitle(enPreparing.tree)}」/「${toolSummary(enPreparing.tree)}」）`,
+)
+const enMapStart = mountToolCard('map', {
+  phase: 'start',
+  block: toolBlock('map', { args: toolArgs({ text: { url: 'https://en.example' } }) }),
+}, englishHarness)
+check(
+  toolTitle(enMapStart.tree) === TOOL_TITLES_EN.map && toolSummary(enMapStart.tree) === 'Running… · https://en.example',
+  `T1 en: map start 的标题与 summary 是英文（实际「${toolTitle(enMapStart.tree)}」/「${toolSummary(enMapStart.tree)}」）`,
+)
+const enExtractResult = mountToolCard('extract', {
+  phase: 'result',
+  block: toolBlock('extract', { meta: { succeeded: 2, failed: 1 } }),
+}, englishHarness)
+check(
+  toolSummary(enExtractResult.tree) === '2 extracted · 1 failed',
+  `T1 en: extract result summary 是英文（实际「${toolSummary(enExtractResult.tree)}」）`,
+)
+const enCrawlResult = mountToolCard('crawl', {
+  phase: 'result',
+  block: toolBlock('crawl', { meta: { pages: 3, truncated: true } }),
+}, englishHarness)
+check(
+  toolTitle(enCrawlResult.tree) === TOOL_TITLES_EN.crawl && toolSummary(enCrawlResult.tree) === '3 pages · truncated',
+  `T1 en: crawl result 是英文并带 truncated（实际「${toolTitle(enCrawlResult.tree)}」/「${toolSummary(enCrawlResult.tree)}」）`,
+)
+check(
+  !/[\u4e00-\u9fff]/.test([
+    toolTitle(enPreparing.tree), toolSummary(enPreparing.tree),
+    toolTitle(enMapStart.tree), toolSummary(enMapStart.tree),
+    toolTitle(enExtractResult.tree), toolSummary(enExtractResult.tree),
+    toolTitle(enCrawlResult.tree), toolSummary(enCrawlResult.tree),
+  ].join(' ')),
+  'T1 en: 英文卡片里没有中文文案泄漏（t 走 en 字典）',
+)
+
+// ---- 14h) summarize / detailsText 分支（探针） ----
+//
+// `summarize`/`detailsText` 是 tool-views 导出的纯函数，但客户端 bundle 的入口
+// 只导出 apply/inject（模块 keys = ['apply','inject']），Node 侧无法直接 import。
+// 这里用同一份注册组件做探针：summary 节点文本 = summarize 的返回值，展开后的
+// `.dstav-tool-text` = detailsText 的返回值。行为覆盖等价，失败信息仍指向具体分支。
+
+// summarize：阶段
+check(summarizeVia('map', 'preparing', toolBlock('map')) === '准备中…', 'P1 summarize: preparing → tool.preparing')
+check(
+  summarizeVia('extract', 'start', toolBlock('extract', { args: toolArgs({ value: { urls: ['a', 'b'] } }) })) === '执行中… · 2 URLs',
+  'P2 summarize: start → 运行中文案 + 输入摘要（URL 数量）',
+)
+check(
+  summarizeVia('extract', 'start', toolBlock('extract')) === '执行中…',
+  'P3 summarize: start 没有输入摘要时只报运行中',
+)
+
+// summarize：meta 缺失 / 类型不对时的回退
+check(
+  summarizeVia('extract', 'result', toolBlock('extract', { args: toolArgs({ value: { urls: ['a', 'b'] } }) })) === '2 URLs',
+  'P4 summarize: result 缺 meta → 回退到输入摘要',
+)
+check(
+  summarizeVia('crawl', 'result', toolBlock('crawl')) === '',
+  'P5 summarize: result 既无 meta 也无输入 → 空串（组件不渲染 summary 节点）',
+)
+check(
+  summarizeVia('map', 'result', toolBlock('map', {
+    meta: { count: '12' },
+    args: toolArgs({ text: { url: 'https://fallback.example' } }),
+  })) === 'https://fallback.example',
+  'P6 summarize: meta 字段类型不对（count 是字符串）→ 当作缺失，回退输入摘要',
+)
+
+// summarize：计数与 truncated
+check(
+  summarizeVia('extract', 'result', toolBlock('extract', { meta: { succeeded: 2, failed: 1 } })) === '2 成功 · 1 失败',
+  'P7 summarize: extract 报成功/失败数',
+)
+check(
+  summarizeVia('extract', 'result', toolBlock('extract', { meta: { failed: 2 } })) === '0 成功 · 2 失败',
+  'P8 summarize: 缺 succeeded 按 0 计（0 成功 · 2 失败）',
+)
+check(
+  summarizeVia('map', 'result', toolBlock('map', { meta: { count: 12 } })) === '12 个链接',
+  'P9 summarize: map 报链接数',
+)
+check(
+  summarizeVia('map', 'result', toolBlock('map', { meta: { count: 12, truncated: true } })) === '12 个链接 · 已截断',
+  'P10 summarize: truncated 追加在计数之后',
+)
+check(
+  summarizeVia('map', 'result', toolBlock('map', { meta: { truncated: true } })) === '已截断',
+  'P11 summarize: map 只有 truncated 时只报「已截断」',
+)
+check(
+  summarizeVia('crawl', 'result', toolBlock('crawl', { meta: { pages: 3, truncated: true } })) === '3 个页面 · 已截断',
+  'P12 summarize: crawl 报页数 + truncated',
+)
+check(
+  summarizeVia('crawl', 'result', toolBlock('crawl', { meta: { pages: 0 } })) === '0 个页面',
+  'P13 summarize: 0 是有效计数（不会被当成缺失）',
+)
+
+// summarize：失败优先于 meta
+check(
+  summarizeVia('extract', 'result', toolBlock('extract', {
+    isError: true,
+    error: { code: 'E_TIMEOUT' },
+    meta: { succeeded: 1, failed: 0 },
+  })) === '失败 · E_TIMEOUT',
+  'P14 summarize: isError 优先于 meta，带稳定 code',
+)
+check(
+  summarizeVia('extract', 'result', toolBlock('extract', { isError: true })) === '失败',
+  'P15 summarize: isError 无 code 只报「失败」',
+)
+
+// detailsText：阶段
+check(
+  detailsVia('preparing', toolBlock('extract', { argsRaw: '{"url":"https://a"}' })) === '{"url":"https://a"}',
+  'P16 detailsText: preparing 阶段展示 argsRaw',
+)
+check(detailsVia('preparing', toolBlock('extract')) === undefined, 'P17 detailsText: preparing 无 argsRaw → undefined')
+check(
+  detailsVia('start', toolBlock('extract', { argsRaw: '{"urls":[]}' })) === '{"urls":[]}',
+  'P18 detailsText: start 阶段展示 argsRaw',
+)
+
+// detailsText：result 只读 content
+check(
+  detailsVia('result', toolBlock('extract', { content: textContent('A', 'B') })) === 'A\n\nB',
+  'P19 detailsText: 多个 text block 用空行拼接',
+)
+check(
+  detailsVia('result', toolBlock('extract', { content: [{ type: 'image', text: 'X' }] })) === undefined,
+  'P20 detailsText: 非 text block 被忽略 → undefined',
+)
+check(
+  detailsVia('result', toolBlock('extract', { content: textContent('   ') })) === undefined,
+  'P21 detailsText: 只有空白的结果 trim 后为空 → undefined',
+)
+check(
+  detailsVia('result', toolBlock('extract', { argsRaw: '{"a":1}' })) === undefined,
+  'P22 detailsText: result 阶段不读 argsRaw',
+)
+
+// detailsText：6000 截断
+const exact6000 = detailsVia('result', toolBlock('extract', { content: textContent('y'.repeat(6000)) }))
+check(exact6000?.length === 6000 && exact6000.endsWith('y'), 'P23 detailsText: 恰好 6000 字符不截断')
+const over6000 = detailsVia('result', toolBlock('extract', { content: textContent('z'.repeat(6500)) }))
+check(
+  over6000?.length === 6001 && over6000?.slice(0, 6000) === 'z'.repeat(6000) && over6000?.endsWith('…') === true,
+  `P24 detailsText: 超过 6000 截断为 6000 + 省略号（实际 ${over6000?.length} 字符）`,
+)
+const rawOver6000 = detailsVia('start', toolBlock('extract', { argsRaw: 'r'.repeat(6500) }))
+check(
+  rawOver6000?.length === 6001 && rawOver6000?.endsWith('…') === true,
+  `P25 detailsText: argsRaw 同样按 6000 截断（实际 ${rawOver6000?.length} 字符）`,
+)
+
+// ---- 15) 服务缺失：注册分支不抛错、工具卡不受影响 ----
 
 const emptyHarness = createHarness({ services: false })
 noThrow(() => clientModule.apply(emptyHarness.ctx), 'configForms/remote 缺失时 apply 不抛错')
-check(emptyHarness.state.registrations.length === 0, '服务缺失时不注册任何插槽条目')
+check(emptyHarness.registration('plugins.item') === undefined, '服务缺失时不注册配置项（无法编辑的卡片不如一条诊断）')
+check(
+  emptyHarness.registrations('tool.call.toolview').length === 3,
+  '服务缺失时三张工具卡仍注册（对话卡片不依赖设置面）',
+)
 check(emptyHarness.state.warnings.length === 1 && emptyHarness.state.warnings[0].includes('configForms'), '服务缺失时留下一条可诊断的 warn')
 
 // ---- 结果 ----

@@ -26,7 +26,13 @@
  */
 
 import { TAVILY_API_KEY_ENV } from '../shared.ts'
-import { TAVILY_SEARCH_DEPTHS, TAVILY_TIME_RANGES, TAVILY_TOPICS } from '../shared.ts'
+import {
+  TAVILY_EXTRACT_DEPTHS,
+  TAVILY_EXTRACT_FORMATS,
+  TAVILY_SEARCH_DEPTHS,
+  TAVILY_TIME_RANGES,
+  TAVILY_TOPICS,
+} from '../shared.ts'
 import type { ConfigFormLike, ConfigSnapshot, RemoteLike } from './types.ts'
 import type { CopyKey } from './locales.ts'
 
@@ -160,11 +166,79 @@ export const FIELDS: readonly FieldSpec[] = [
     hintKey: 'field.excludeDomains.hint',
     placeholder: 'spam.example, junk.org',
   },
+  // ---- native extraction tools (tavily_extract / tavily_map / tavily_crawl) ----
   {
-    field: 'useMcp',
+    field: 'toolsEnabled',
     kind: 'boolean',
-    labelKey: 'field.useMcp.label',
-    hintKey: 'field.useMcp.hint',
+    labelKey: 'field.toolsEnabled.label',
+    hintKey: 'field.toolsEnabled.hint',
+  },
+  {
+    field: 'extractDepth',
+    kind: 'select',
+    labelKey: 'field.extractDepth.label',
+    hintKey: 'field.extractDepth.hint',
+    options: TAVILY_EXTRACT_DEPTHS,
+  },
+  {
+    field: 'extractFormat',
+    kind: 'select',
+    labelKey: 'field.extractFormat.label',
+    hintKey: 'field.extractFormat.hint',
+    options: TAVILY_EXTRACT_FORMATS,
+  },
+  {
+    field: 'timeoutSeconds',
+    kind: 'number',
+    labelKey: 'field.timeoutSeconds.label',
+    hintKey: 'field.timeoutSeconds.hint',
+    invalidKey: 'field.timeoutSeconds.invalid',
+    min: 5,
+    max: 300,
+  },
+  {
+    field: 'contentMaxChars',
+    kind: 'number',
+    labelKey: 'field.contentMaxChars.label',
+    hintKey: 'field.contentMaxChars.hint',
+    invalidKey: 'field.contentMaxChars.invalid',
+    min: 1000,
+  },
+  {
+    field: 'crawlLimit',
+    kind: 'number',
+    labelKey: 'field.crawlLimit.label',
+    hintKey: 'field.crawlLimit.hint',
+    invalidKey: 'field.crawlLimit.invalid',
+    min: 1,
+    max: 100,
+  },
+  {
+    field: 'crawlMaxDepth',
+    kind: 'number',
+    labelKey: 'field.crawlMaxDepth.label',
+    hintKey: 'field.crawlMaxDepth.hint',
+    invalidKey: 'field.crawlMaxDepth.invalid',
+    min: 1,
+    max: 5,
+  },
+  {
+    field: 'crawlMaxBreadth',
+    kind: 'number',
+    labelKey: 'field.crawlMaxBreadth.label',
+    hintKey: 'field.crawlMaxBreadth.hint',
+    invalidKey: 'field.crawlMaxBreadth.invalid',
+    min: 1,
+    max: 500,
+  },
+  {
+    field: 'mapLimit',
+    kind: 'number',
+    labelKey: 'field.mapLimit.label',
+    hintKey: 'field.mapLimit.hint',
+    invalidKey: 'field.mapLimit.invalid',
+    min: 1,
+    max: 500,
   },
 ]
 

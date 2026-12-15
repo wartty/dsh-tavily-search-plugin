@@ -11,11 +11,6 @@
  */
 
 const keys = {
-  title: ['Tavily Web Search', 'Tavily 网页搜索'],
-  description: [
-    'Tavily-backed web search provider (free tier by default).',
-    'Tavily API 搜索提供方(默认走免费额度)。',
-  ],
   'summary.secretSet': ['key configured', '密钥已配置'],
   'summary.secretUnset': ['key not configured', '密钥未配置'],
   'summary.secretUnknown': ['key state unknown', '密钥状态未知'],
@@ -78,29 +73,6 @@ const keys = {
   'badge.overridden': ['overridden', '已覆盖'],
   'badge.reset': ['reset', '重置'],
   'invalid.fallback': ['Invalid value', '取值不合法'],
-  'mcp.asking.title': ['Is the Tavily MCP server already configured?', '是否已经配置了 Tavily 的 MCP 服务器？'],
-  'mcp.asking.yes': ['Yes, configured', '是，已配置'],
-  'mcp.asking.no': ['No, not yet', '否，未配置'],
-  'mcp.guide.title': [
-    'No Tavily MCP server yet. Paste this into ~/.dsh/profiles/web/cordis.patch.yml and restart DSH:',
-    '尚未配置 Tavily MCP 服务器。将以下配置粘贴到 ~/.dsh/profiles/web/cordis.patch.yml,然后重启 DSH:',
-  ],
-  'mcp.guide.copy': ['Copy config', '复制配置'],
-  'mcp.guide.copied': ['Copied', '已复制'],
-  'mcp.guide.copyFailed': ['Copy failed — select manually', '复制失败,请手动选择'],
-  'mcp.guide.back': ['Back', '返回'],
-  'mcp.guide.note': [
-    'After pasting and restarting, the model sees {tools}; once this switch is saved, web_search hands off to MCP search and spends no REST credits.',
-    '粘贴并重启后,模型会看到 {tools} 工具;本开关保存后,web_search 将让位给 MCP 搜索且不消耗 REST 配额。',
-  ],
-  // The one translated part of the patch snippet: the rest is verbatim YAML the
-  // user pastes, and the README carries the same snippet for the Chinese reader.
-  'mcp.guide.snippetPlaceholder': [
-    'paste your key here — see ~/.dsh/.credentials.yaml',
-    '把你的 key 粘到这里 — 见 ~/.dsh/.credentials.yaml',
-  ],
-  // The empty value of a control: an unset number input and the select option
-  // whose value `''` means "inherit the layer below".
   'field.unset': ['(not set)', '(未设置)'],
   'field.baseURL.label': ['Endpoint', '接口地址'],
   'field.baseURL.hint': [
@@ -168,11 +140,75 @@ const keys = {
     'Comma separated; drop results from these domains (up to 150).',
     '逗号分隔,从结果中排除这些域名(最多 150 个)。',
   ],
-  'field.useMcp.label': ['Use the Tavily MCP server', '使用 Tavily MCP 服务器'],
-  'field.useMcp.hint': [
-    'web_search hands off to {tool} and friends once on (configure the MCP server first — the switch shows a snippet).',
-    '开启后 web_search 让位给 {tool} 等 MCP 工具(需先配置 MCP 服务器,开关下方会给配置片段)。',
+  title: ['Tavily', 'Tavily'],
+  description: [
+    'Web search through the Tavily API, plus native extract / map / crawl tools.',
+    '让网页搜索走 Tavily API,并提供原生 extract / map / crawl 工具。',
   ],
+  'field.toolsEnabled.label': ['Extraction tools', '提取类工具'],
+  'field.toolsEnabled.hint': [
+    'Offer the tavily_extract / tavily_map / tavily_crawl tools to the model. Off keeps only web_search.',
+    '向模型提供 tavily_extract / tavily_map / tavily_crawl 三个工具;关闭后只保留 web_search。',
+  ],
+  'field.extractDepth.label': ['Extraction depth', '提取深度'],
+  'field.extractDepth.hint': [
+    'advanced also reads tables and embedded content and costs twice the credits.',
+    'advanced 会额外读取表格与嵌入内容,消耗双倍 credits。',
+  ],
+  'field.extractFormat.label': ['Content format', '内容格式'],
+  'field.extractFormat.hint': [
+    'markdown keeps structure; text is plainer and can be slower.',
+    'markdown 保留结构;text 更朴素但可能更慢。',
+  ],
+  'field.timeoutSeconds.label': ['Tool timeout (s)', '工具超时(秒)'],
+  'field.timeoutSeconds.hint': [
+    'Longest a single tool call may run before it is stopped (5–300s).',
+    '单次工具调用最长运行时间(5–300 秒),超过即中止。',
+  ],
+  'field.timeoutSeconds.invalid': ['Must be an integer from 5 to 300', '必须是 5–300 的整数'],
+  'field.contentMaxChars.label': ['Content cap (characters)', '单页内容上限(字符)'],
+  'field.contentMaxChars.hint': [
+    'Per-page cap for extracted content, ellipsis included. Cut content is reported as truncated.',
+    '每个页面的提取内容上限(含省略号);被截断会在结果里标注。',
+  ],
+  'field.contentMaxChars.invalid': ['Must be an integer ≥ 1000', '必须是 ≥ 1000 的整数'],
+  'field.crawlLimit.label': ['Crawl page budget', '爬取页数预算'],
+  'field.crawlLimit.hint': [
+    'Pages one crawl may process (1–100). Credits are spent per page.',
+    '单次爬取最多处理的页面数(1–100);credits 按页消耗。',
+  ],
+  'field.crawlLimit.invalid': ['Must be an integer from 1 to 100', '必须是 1–100 的整数'],
+  'field.crawlMaxDepth.label': ['Crawl / map depth', '爬取/映射深度'],
+  'field.crawlMaxDepth.hint': [
+    'How far from the seed URL crawl and map may follow links (1–5).',
+    '爬取与映射从种子 URL 向外跟随链接的层数(1–5)。',
+  ],
+  'field.crawlMaxDepth.invalid': ['Must be an integer from 1 to 5', '必须是 1–5 的整数'],
+  'field.crawlMaxBreadth.label': ['Crawl / map breadth', '爬取/映射广度'],
+  'field.crawlMaxBreadth.hint': [
+    'Links followed per level of the tree (1–500).',
+    '树的每一层最多跟随的链接数(1–500)。',
+  ],
+  'field.crawlMaxBreadth.invalid': ['Must be an integer from 1 to 500', '必须是 1–500 的整数'],
+  'field.mapLimit.label': ['Map page budget', '地图页数预算'],
+  'field.mapLimit.hint': [
+    'URLs one map may process (1–500). Mapping is far cheaper than crawling.',
+    '单次站点映射最多处理的 URL 数(1–500);映射远比爬取便宜。',
+  ],
+  'field.mapLimit.invalid': ['Must be an integer from 1 to 500', '必须是 1–500 的整数'],
+  'tool.extract.title': ['Tavily extract', 'Tavily 提取'],
+  'tool.map.title': ['Tavily site map', 'Tavily 站点地图'],
+  'tool.crawl.title': ['Tavily crawl', 'Tavily 爬取'],
+  'tool.preparing': ['Preparing…', '准备中…'],
+  'tool.running': ['Running…', '执行中…'],
+  'tool.failed': ['Failed', '失败'],
+  'tool.truncated': ['truncated', '已截断'],
+  'tool.showDetails': ['Show details', '展开详情'],
+  'tool.hideDetails': ['Hide details', '收起详情'],
+  'tool.summary.urls': ['{count} URLs', '{count} 个链接'],
+  'tool.summary.pages': ['{count} pages', '{count} 个页面'],
+  'tool.summary.failed': ['{failed} failed', '{failed} 失败'],
+  'tool.summary.results': ['{ok} extracted · {failed} failed', '{ok} 成功 · {failed} 失败'],
 } as const
 
 /** Every copy key, with its English and Simplified Chinese text. */

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Tavily Web Search",
-    "description": "Routes the web_search tool through the Tavily API: endpoint, result budget, depth, topic and time window, plus an optional MCP hand-off mode.",
+    "description": "Searches the web through the Tavily API and adds native extract / map / crawl tools: endpoint, result budget, depth, limits and timeouts.",
     "detail": "docs/DETAIL.md"
   }
 }
