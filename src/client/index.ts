@@ -30,9 +30,13 @@ import { injectStyles } from './styles.ts'
  * registers into (`slots`), the per-entry config forms it edits (`configForms`),
  * the Client locale service carrying the card's copy (`locale`), and the remote
  * surface carrying both the credential domain and its invalidation events
- * (`remote`, `remote.credentials`).
+ * (`remote`, `remote:credentials`).
+ *
+ * The associated child key is `remote:credentials` (DSH 0.4.0, cordis 4.3): a
+ * colon joins associated service keys in `inject`/`ctx.get`, while JavaScript
+ * property access such as `ctx.remote.credentials` stays dotted.
  */
-export const inject = ['slots', 'locale', 'configForms', 'remote', 'remote.credentials']
+export const inject = ['slots', 'locale', 'configForms', 'remote', 'remote:credentials']
 
 /** Register the dictionaries, mount the stylesheet once, register the page and the tool cards. */
 export function apply(ctx: Context): void {

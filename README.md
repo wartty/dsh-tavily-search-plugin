@@ -11,7 +11,7 @@ Wires [Tavily](https://tavily.com) into DeepSeek Harness's `web_search` tool as 
 <div align="center">
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
-[![DSH ≥ 0.3.0-rc.2](https://img.shields.io/badge/DSH-%E2%89%A5%200.3.0--rc.2-blueviolet)](https://github.com/deepseek-ai/deepseek-harness)
+[![DSH ≥ 0.4.0-rc.1](https://img.shields.io/badge/DSH-%E2%89%A5%200.4.0--rc.1-blueviolet)](https://github.com/deepseek-ai/deepseek-harness)
 [![Node ≥ 24.22.3](https://img.shields.io/badge/Node-%E2%89%A5%2024.22.3-339933)](https://nodejs.org)
 [![Tavily API](https://img.shields.io/badge/Tavily-API-FF6B35)](https://tavily.com)
 
@@ -25,9 +25,14 @@ DeepSeek Harness 自带的 `web_search` 工具默认走 DeepSeek 自己的搜索
 
 实现路径:写一个 Cordis 插件,向 `ctx.web.registerSearchProvider(...)` 注册 `TavilySearchProvider`,并通过 `ctx.tools` 声明 **三个原生工具**(`tavily_extract` / `tavily_map` / `tavily_crawl`)。**全程不修改 DeepSeek Harness 任何源码**。
 
-> ### ⚠️ DSH 版本适配(当前目标 0.3.0-rc.2)
+> ### ⚠️ DSH 版本适配(当前目标 0.4.0-rc.1)
 >
-> **0.3.0 适配要点(本版新增):**
+> **0.4.0 适配要点(本版新增):**
+>
+> - **关联服务键改用 `:`**:cordis 4.3 起 `inject`/`ctx.get` 里的关联子服务键是 `remote:credentials`(`.` 写法只靠临时兼容层静默转换,后续会移除)。本插件客户端 `inject` 已迁移;代码里的 `ctx.remote.credentials` 属性访问保持点号不变。0.3.x 因此不再在支持范围内。
+> - **其余 API 面(0.4.0-rc.1 实测零漂移)**:`defineTool`/`projectToolSchema`、`WebSearchProvider`(含 `title`/`description`)、凭证 seam、`plugins.item` 与 `tool.call.toolview` 插槽、volatile 配置模型均未变。
+>
+> **0.3.0 适配要点:**
 >
 > - **`engines.dsh` 改为 `^0.3.0-rc.2`**:接受 `0.3.0-rc.2`、后续 `0.3.0-rc.x`、`0.3.0` 与 `0.3.x`;拒绝 `0.2.x` 与 `0.4.0`。官方 `dsh-version.md` 的口径是"以下界写运行版本、预发布后缀精确复制",声明了就单独生效(peer 范围被忽略)。
 > - **搜索提供方现在会出现在设置的「网页搜索与获取」下拉里**:0.3.0 的 `dsh-client-ui-settings-web-search` 用 `remote.web.listProviders()` 构造菜单 —— 官方 id 优先,其余**所有已注册 provider** 排在后面。本插件因此给 provider 加了 `title`(`Tavily`)与多语言 `description`(en 必填、zh 提供),选中后宿主会提示"请在该插件自己的设置中配置",配置入口仍是 Plugin Manager 详情页。
@@ -263,7 +268,7 @@ pnpm dsh web
 
 | 项目 | 要求 |
 |------|------|
-| DeepSeek Harness | ≥ 0.3.0-rc.2(由 `engines.dsh: "^0.3.0-rc.2"` 声明并校验;0.3.0-rc.2 实测) |
+| DeepSeek Harness | ≥ 0.4.0-rc.1(由 `engines.dsh: "^0.4.0-rc.1"` 声明并校验;0.4.0-rc.1 实测) |
 | Node.js | ≥ 24.22.3 |
 | pnpm | ≥ 9 |
 | Tavily 账号 + API Key | 注册 [tavily.com](https://tavily.com/),免费层 1000 次/月,控制台拿 `tvly-...` 形式的 key |
@@ -662,7 +667,7 @@ export function apply(ctx: Context, config: Config): void {
 
 ```ts
 // src/client/index.ts
-export const inject = ['slots', 'locale', 'configForms', 'remote', 'remote.credentials']
+export const inject = ['slots', 'locale', 'configForms', 'remote', 'remote:credentials'] // DSH 0.4.0: associated key 用 `:`
 
 export function apply(ctx: ClientContext): void {
   injectStyles()                            // 注入主题化的 .dstav-* CSS
@@ -1096,7 +1101,8 @@ pnpm add --save github:<your-org>/dsh-tavily-search-plugin
 | 0.1.x(至 0.1.5-rc.2) | ✅ | 设置走 `installSection` + `settingsScope` 卡片,`~/.dsh/settings.yaml` 承载用户层 |
 | **≥ 0.2.0-rc.2** | ✅ host + client | 设置模型重做:表单由 DSH 从 `Config` schema 自动派生(不再有 `installSection`),用户层迁到 profile patch 文档;卡片已移植到 `ctx.configForms` + Plugin Manager 的 `plugins.item` 插槽 |
 | 0.2.1 ~ 0.2.2 | ✅ | 兼容性改读 `engines.dsh`(本插件已声明 `>=0.2.0-rc.2 <0.3.0-0`);**0.2.2 起只注册 `plugins.item`**(Plugin Manager 接管插件配置,旧设置区 `settings.plugins.tab` 由只读 inventory 接管、不再由第三方注册,内置 web-search 同伴包已删除);`configForms`、`plugins.item` 与凭证域接口在 0.2.2-rc.5 下逐一核对无漂移,启动零告警 |
-| **0.3.0-rc.2** | ✅ host + client | `engines.dsh` 改为 `^0.3.0-rc.2`;provider 增加 `title`/`description` 以进入「网页搜索与获取」下拉;新增三个原生工具与对话卡片,删除 MCP 让位模式;类型检查、构建、测试与启动均对 0.3.0-rc.2 实测 |
+| **0.3.0-rc.2** | ✅ host + client | `engines.dsh` 改为 `^0.3.0-rc.2`;provider 增加 `title`/`description` 以进入「网页搜索与获取」下拉;新增三个原生工具与对话卡片,删除 MCP 让位模式 |
+| **0.4.0-rc.1** | ✅ host + client | `engines.dsh` 改为 `^0.4.0-rc.1`(0.3.x 不再支持);客户端 `inject` 的关联服务键迁到 `remote:credentials`(cordis 4.3);其余 API 面实测零漂移,启动零告警 |
 | Node ≥ 24.22.3 | ✅ | DSH 0.3.0 的 `engines.node` 为 `^24.22.3 \|\| >=26.13.1` |
 | Node 18 | ❌ | DSH 已不支持 |
 | Tavily API v1 | ✅ | 本插件用 `/search` endpoint,标准 v1 协议 |

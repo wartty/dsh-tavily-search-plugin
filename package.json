@@ -1,7 +1,7 @@
 {
   "name": "dsh-tavily-search-plugin",
-  "version": "0.4.0",
-  "description": "Tavily-backed (free) web search provider for the DeepSeek Harness web capability seam (ctx.web). Dual-face plugin: host registers the provider into the web seam and installs the settings namespace; client half contributes a settings card on the Settings → Plugins page.",
+  "version": "0.4.1",
+  "description": "Tavily-backed (free) web search provider for the DeepSeek Harness web capability seam (ctx.web). Dual-face plugin: host registers the provider into the web seam and installs the settings namespace; client half contributes a settings card on the Settings \u2192 Plugins page.",
   "type": "module",
   "main": "./lib/index.js",
   "types": "./lib/index.d.ts",
@@ -59,26 +59,26 @@
   ],
   "license": "MIT",
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.2.0",
-    "@deepseek-ai/dsh-credentials": "^0.3.0-rc.2",
-    "@deepseek-ai/dsh-error": "^0.3.0-rc.2",
-    "@deepseek-ai/dsh-launch-environment": "^0.3.0-rc.2",
-    "@deepseek-ai/dsh-llm": "^0.3.0-rc.2",
-    "@deepseek-ai/dsh-tools": "^0.3.0-rc.2",
-    "@deepseek-ai/dsh-util-values": "^0.3.0-rc.2",
-    "@deepseek-ai/dsh-web": "^0.3.0-rc.2",
-    "@deepseek-ai/schemastery": "^3.20.0"
+    "@deepseek-ai/cordis": "^4.3.0",
+    "@deepseek-ai/dsh-credentials": "^0.4.0-rc.1",
+    "@deepseek-ai/dsh-error": "^0.4.0-rc.1",
+    "@deepseek-ai/dsh-launch-environment": "^0.4.0-rc.1",
+    "@deepseek-ai/dsh-llm": "^0.4.0-rc.1",
+    "@deepseek-ai/dsh-tools": "^0.4.0-rc.1",
+    "@deepseek-ai/dsh-util-values": "^0.4.0-rc.1",
+    "@deepseek-ai/dsh-web": "^0.4.0-rc.1",
+    "@deepseek-ai/schemastery": "^3.21.0"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.2.0",
-    "@deepseek-ai/dsh-credentials": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-error": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-launch-environment": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-llm": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-tools": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-util-values": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-web": "0.3.0-rc.2",
-    "@deepseek-ai/schemastery": "3.20.0",
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/dsh-credentials": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-error": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-launch-environment": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-llm": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-util-values": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-web": "0.4.0-rc.1",
+    "@deepseek-ai/schemastery": "3.21.0",
     "@types/react": "~18.3.1",
     "react": "^18.2.0",
     "tsdown": "^0.22.0",
@@ -86,6 +86,6 @@
   },
   "icon": "./icon.svg",
   "engines": {
-    "dsh": "^0.3.0-rc.2"
+    "dsh": "^0.4.0-rc.1"
   }
 }
